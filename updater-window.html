@@ -410,8 +410,8 @@
         </div>
 
         <div class="full-update-warn hidden" id="full-update-warn">
-            ⚠️ Pembaruan ini mencakup perubahan inti (Electron / dependency) yang tidak
-            bisa di-patch otomatis. Silakan unduh versi penuh dari halaman rilis.
+            <span id="full-update-text">Pembaruan ini mengganti mesin aplikasi (Electron dan dependensinya),
+            sehingga tidak dapat dipasang per berkas.</span>
         </div>
 
         <div class="summary" id="summary">
@@ -442,6 +442,7 @@
 
     <div id="footer">
         <button class="btn secondary" id="btn-later">Nanti Saja</button>
+        <button class="btn secondary hidden" id="btn-manual">Unduh Manual</button>
         <button class="btn primary" id="btn-update">Perbarui Sekarang</button>
         <button class="btn success hidden" id="btn-restart">Restart Sekarang</button>
     </div>
@@ -516,14 +517,139 @@
             el('changelog-body').innerHTML = renderMarkdown(info.changelog || '');
             renderFiles();
 
-            if (info.requiresFullUpdate) {
-                el('full-update-warn').classList.remove('hidden');
-                el('summary').classList.add('hidden');
-                const btn = el('btn-update');
-                btn.textContent = '⬇ Buka Halaman Rilis';
-                btn.dataset.full = '1';
+            if (info.requiresFullUpdate) setupFullUpdate();
+        });
+
+        // ---- Pembaruan penuh (Tier-2) ----
+        const formatMb = (bytes) => (Number(bytes || 0) / (1024 * 1024))
+            .toLocaleString('id-ID', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' MB';
+
+        const FULL_NOTES = {
+            manual: 'Setelah mengunduh, ekstrak paket ke folder baru, lalu salin folder aset/music, aset/wallpaper, '
+                + 'aset/save, aset/character, dan aset/game/visual_novels dari folder aplikasi lama.',
+            auto: 'Keaslian paket diperiksa sebelum dipasang. Jika versi baru gagal dibuka, versi sebelumnya dipulihkan otomatis.',
+            preparing: 'Paket sedang disiapkan. Aplikasi tetap dapat dipakai selama menunggu.',
+            ready: 'Aplikasi akan ditutup, versi baru dipasang, lalu aplikasi dibuka kembali. '
+                + 'Jika ada naskah editor yang belum disimpan, aplikasi menanyakannya lebih dulu.',
+            armed: 'Pembaruan akan dipasang begitu aplikasi ditutup.'
+        };
+
+        function setupFullUpdate() {
+            el('full-update-warn').classList.remove('hidden');
+            el('summary').classList.add('hidden');
+            const fi = info.fullInstall || {};
+            const intro = 'Pembaruan ini mengganti mesin aplikasi (Electron dan dependensinya), '
+                + 'sehingga tidak dapat dipasang per berkas.';
+            if (fi.available) {
+                el('full-update-text').textContent = intro + ' Aplikasi dapat mengunduh paket lengkap'
+                    + (fi.size ? ' (' + formatMb(fi.size) + ')' : '')
+                    + ' dan memasangnya otomatis. Musik, wallpaper, simpanan, dan novel Anda dipindahkan ke versi baru.';
+                el('btn-manual').classList.remove('hidden');
+                const state = info.fullInstallState;
+                setFullMode(state === 'armed' || state === 'ready' ? state : 'auto');
+            } else {
+                el('full-update-text').textContent = intro + ' Silakan unduh paket lengkap dari halaman rilis.'
+                    + (fi.reason ? ' ' + fi.reason : '');
+                setFullMode('manual');
+            }
+        }
+
+        function setFullMode(mode) {
+            const btn = el('btn-update');
+            const later = el('btn-later');
+            btn.dataset.mode = mode;
+            btn.disabled = mode === 'preparing';
+            later.disabled = false;
+            btn.textContent = {
+                manual: 'Buka Halaman Rilis',
+                auto: 'Pasang Otomatis',
+                preparing: 'Menyiapkan...',
+                ready: 'Tutup dan Pasang',
+                armed: 'Tutup dan Pasang'
+            }[mode];
+            later.textContent = mode === 'preparing' ? 'Batalkan'
+                : mode === 'armed' ? 'Batalkan Pemasangan'
+                    : 'Nanti Saja';
+            el('footer-note').textContent = FULL_NOTES[mode];
+        }
+
+        // Kecepatan dihitung per jendela minimal satu detik, supaya angkanya
+        // tidak melompat-lompat setiap potongan data datang.
+        let speedSample = null;
+
+        ipcRenderer.on('updater:full-progress', (e, p) => {
+            if (!p) return;
+            const fill = el('progress-fill');
+            const text = el('progress-text');
+            if (p.phase === 'check') {
+                text.textContent = 'Memeriksa ruang disk dan berkas rilis...';
+            } else if (p.phase === 'download') {
+                const pct = p.total ? (p.received / p.total) * 100 : 0;
+                fill.style.width = pct.toFixed(1) + '%';
+                const now = Date.now();
+                if (!speedSample || p.received < speedSample.bytes) speedSample = { t: now, bytes: p.received, rate: 0 };
+                else if (now - speedSample.t >= 1000) {
+                    speedSample = {
+                        t: now,
+                        bytes: p.received,
+                        rate: (p.received - speedSample.bytes) / ((now - speedSample.t) / 1000)
+                    };
+                }
+                text.textContent = (p.resumed ? 'Melanjutkan unduhan: ' : 'Mengunduh paket: ')
+                    + formatMb(p.received) + ' dari ' + formatMb(p.total)
+                    + (speedSample.rate ? ' (' + formatMb(speedSample.rate) + '/detik)' : '');
+            } else if (p.phase === 'retry') {
+                text.textContent = 'Koneksi terputus, mencoba lagi (' + p.attempt + ' dari ' + p.maxAttempts + ')...';
+                speedSample = null;
+            } else if (p.phase === 'verify') {
+                text.textContent = 'Memeriksa keaslian paket...';
+            } else if (p.phase === 'extract') {
+                fill.style.width = (p.total ? (p.done / p.total) * 100 : 0).toFixed(1) + '%';
+                text.textContent = 'Mengekstrak paket: ' + formatMb(p.done) + ' dari ' + formatMb(p.total);
+            } else if (p.phase === 'ready') {
+                fill.style.width = '100%';
+                text.textContent = 'Paket siap dipasang.';
             }
         });
+
+        async function onFullUpdateClick() {
+            const mode = el('btn-update').dataset.mode;
+            if (mode === 'manual') {
+                if (info.releaseUrl) ipcRenderer.send('updater:open-external', info.releaseUrl);
+                return;
+            }
+            if (mode === 'ready' || mode === 'armed') {
+                el('btn-update').disabled = true;
+                el('btn-later').disabled = true;
+                el('footer-note').textContent = 'Menutup aplikasi untuk memasang pembaruan...';
+                const result = await ipcRenderer.invoke('updater:full-install');
+                if (!result || !result.success) {
+                    setFullMode('auto');
+                    el('progress-text').textContent = 'Gagal: ' + ((result && result.error) || 'tidak diketahui');
+                }
+                return;
+            }
+
+            setFullMode('preparing');
+            speedSample = null;
+            el('progress-wrap').classList.add('visible');
+            el('progress-fill').style.width = '0%';
+            el('progress-text').textContent = 'Memeriksa ruang disk dan berkas rilis...';
+            const result = await ipcRenderer.invoke('updater:full-prepare');
+            if (result && result.success) {
+                setFullMode('ready');
+                el('progress-fill').style.width = '100%';
+                el('progress-text').textContent = 'Paket siap dipasang.';
+            } else if (result && result.cancelled) {
+                setFullMode('auto');
+                el('progress-text').textContent = 'Persiapan dibatalkan. Unduhan yang sudah masuk dilanjutkan pada percobaan berikutnya.';
+            } else {
+                setFullMode('auto');
+                el('btn-update').textContent = 'Coba Lagi';
+                el('progress-text').textContent = 'Gagal: ' + ((result && result.error) || 'tidak diketahui');
+                el('footer-note').textContent = 'Folder aplikasi belum diubah. Anda dapat mencoba lagi atau memakai Unduh Manual.';
+            }
+        }
 
         // Progress dari main saat apply
         ipcRenderer.on('updater:progress', (e, p) => {
@@ -552,13 +678,25 @@
 
         // ---- Tombol ----
         el('btn-close').addEventListener('click', () => ipcRenderer.send('updater:close-window'));
-        el('btn-later').addEventListener('click', () => ipcRenderer.send('updater:close-window'));
+        el('btn-later').addEventListener('click', async () => {
+            const mode = el('btn-update').dataset.mode;
+            if (info && info.requiresFullUpdate && (mode === 'preparing' || mode === 'armed')) {
+                el('btn-later').disabled = true;
+                await ipcRenderer.invoke('updater:full-cancel');
+                // Batal saat persiapan dijawab sendiri oleh updater:full-prepare
+                // (cancelled), yang mengembalikan tombol ke mode semula.
+                if (mode === 'armed') setFullMode('ready');
+                return;
+            }
+            ipcRenderer.send('updater:close-window');
+        });
+        el('btn-manual').addEventListener('click', () => {
+            if (info && info.releaseUrl) ipcRenderer.send('updater:open-external', info.releaseUrl);
+        });
 
         el('btn-update').addEventListener('click', async () => {
-            // Mode full update: cukup buka halaman rilis
-            if (el('btn-update').dataset.full === '1') {
-                if (info.releaseUrl) ipcRenderer.send('updater:open-external', info.releaseUrl);
-                else ipcRenderer.send('updater:close-window');
+            if (info && info.requiresFullUpdate) {
+                await onFullUpdateClick();
                 return;
             }
 

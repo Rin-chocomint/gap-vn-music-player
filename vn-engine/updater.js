@@ -8,9 +8,10 @@
 //
 // Yang TIDAK ditangani di sini (butuh Tier-2 / download ZIP rilis penuh):
 //   - node_modules / dependency / versi Electron / file .exe
-//   - aset biner besar (font/gambar) — sengaja di-exclude dari manifest "files"
-// Jika rilis menandai app.requiresFullUpdate = true, window hanya menyarankan
-// user mengunduh versi penuh, bukan patch per-file.
+//   - aset biner besar (font/gambar), sengaja di-exclude dari manifest "files"
+// Jika rilis menandai app.requiresFullUpdate = true, Tier-2 di full-update.js yang
+// mengambil alih: unduh ZIP rilis, pasang saat aplikasi keluar. Jalur unduh manual
+// lewat halaman rilis tetap tersedia di jendela pembaruan.
 // =============================================
 
 const fs = require('fs');
@@ -18,12 +19,20 @@ const path = require('path');
 const crypto = require('crypto');
 const https = require('https');
 const os = require('os');
+const fullUpdate = require('./full-update');
 
 // ---- State modul ----
 let deps = null;            // { app, ipcMain, BrowserWindow, dialog, shell, appDir, getMainWindow, localManifest }
 let updaterWindow = null;   // window penawaran update (single instance)
 let pendingUpdateInfo = null; // hasil check terakhir, dipakai saat user klik "Update"
 let shownThisSession = false; // cegah auto-popup berulang dalam 1 sesi
+
+// ---- State Tier-2 ----
+let installLayout = null;       // hasil fullUpdate.resolveInstallLayout, dihitung sekali saat init
+let fullPrepareAbort = null;    // AbortController selama persiapan paket berjalan
+let fullPrepared = null;        // { ref, version } paket yang sudah siap dipasang di sesi ini
+let fullHandoverArmed = false;  // pemasangan menunggu `will-quit`
+let startupCleanupTask = null;  // { run, promise } sisa pembaruan penuh dari sesi sebelumnya
 
 // =============================================
 // Util jaringan: GET dengan User-Agent + follow redirect
@@ -427,6 +436,9 @@ async function checkForUpdates() {
             releaseUrl: effectiveReleaseUrl,
             releaseName,
             requiresFullUpdate,
+            fullInstall: requiresFullUpdate
+                ? fullUpdate.describeFullInstall({ manifest: remote, layout: installLayout, usedRelease })
+                : null,
             added: diff.added,
             modified: diff.modified,
             removed: diff.removed,
@@ -447,7 +459,14 @@ async function checkForUpdates() {
 function toRendererInfo(info) {
     if (!info) return null;
     const { _remoteFiles, _remoteManifest, ...rest } = info;
-    return rest;
+    return { ...rest, fullInstallState: fullInstallState(info) };
+}
+
+function fullInstallState(info) {
+    if (fullHandoverArmed) return 'armed';
+    if (fullPrepareAbort) return 'preparing';
+    if (fullPrepared && info && fullPrepared.ref === info.ref) return 'ready';
+    return 'idle';
 }
 
 // =============================================
@@ -575,6 +594,150 @@ async function applyUpdate(progressCb = () => {}) {
 }
 
 // =============================================
+// Pembaruan penuh (Tier-2): siapkan paket, pasang saat keluar
+// Persiapan berjalan selagi aplikasi hidup dan boleh dibatalkan. Pemasangannya
+// baru terjadi di `will-quit`. Kalau penutupan dibatalkan (editor menanyakan
+// naskah yang belum disimpan), pemasangan menunggu sampai aplikasi benar-benar
+// ditutup, dan bisa dibatalkan dari jendela pembaruan.
+// =============================================
+async function prepareFullUpdate(progressCb = () => {}) {
+    const info = pendingUpdateInfo;
+    if (!info || !info.ok || !info.updateAvailable || !info.requiresFullUpdate) {
+        return { success: false, error: 'Tidak ada pembaruan penuh yang perlu dipasang.' };
+    }
+    if (!info.fullInstall || !info.fullInstall.available) {
+        return { success: false, error: (info.fullInstall && info.fullInstall.reason) || 'Pemasangan otomatis tidak tersedia.' };
+    }
+    if (fullHandoverArmed) return { success: true };
+    if (fullPrepareAbort) return { success: false, error: 'Paket pembaruan sedang disiapkan.' };
+
+    const controller = new AbortController();
+    fullPrepareAbort = controller;
+    fullPrepared = null;
+    try {
+        // Folder kerja yang sama dipakai lagi; sisa sesi sebelumnya harus beres
+        // dulu supaya penghapusannya tidak menyapu paket yang baru diekstrak.
+        await runStartupCleanup();
+        await fullUpdate.prepareFullUpdate({
+            layout: installLayout,
+            cfg: deps.localManifest.updater,
+            ref: info.ref,
+            remoteManifest: info._remoteManifest,
+            latestVersion: info.latestVersion,
+            latestBuild: info.latestBuild,
+            fromVersion: info.currentVersion,
+            onProgress: progressCb,
+            signal: controller.signal
+        });
+        fullPrepared = { ref: info.ref, version: info.latestVersion };
+        return { success: true };
+    } catch (e) {
+        if (fullUpdate.isAbortError(e)) return { success: false, cancelled: true };
+        console.error('[Updater] Persiapan pembaruan penuh gagal:', e.message);
+        return { success: false, error: e.message };
+    } finally {
+        fullPrepareAbort = null;
+    }
+}
+
+function onWillQuitForFullUpdate() {
+    if (!fullHandoverArmed) return;
+    fullHandoverArmed = false;
+    try {
+        fullUpdate.beginHandover({ layout: installLayout, localManifest: deps.localManifest });
+        console.log('[Updater] Skrip pemasang berjalan; versi baru dipasang setelah aplikasi keluar.');
+    } catch (e) {
+        console.error('[Updater] Serah terima pembaruan penuh gagal:', e.message);
+    }
+}
+
+function armFullInstall() {
+    if (!fullPrepared) return { success: false, error: 'Paket pembaruan belum disiapkan.' };
+    if (!fullHandoverArmed) {
+        fullHandoverArmed = true;
+        deps.app.once('will-quit', onWillQuitForFullUpdate);
+    }
+    // Jalur keluar normal, bukan app.exit(): before-quit harus sempat menyimpan
+    // setelan, dan editor harus sempat menanyakan naskah yang belum disimpan.
+    setImmediate(() => deps.app.quit());
+    return { success: true };
+}
+
+function disarmFullInstall() {
+    if (!fullHandoverArmed) return;
+    fullHandoverArmed = false;
+    deps.app.removeListener('will-quit', onWillQuitForFullUpdate);
+}
+
+function showFullUpdateNotice(state) {
+    const failedHard = state.status === 'rollback-failed';
+    const message = failedHard
+        ? 'Pembaruan otomatis gagal dan versi sebelumnya tidak dapat dipulihkan sepenuhnya.'
+        : `Pembaruan otomatis ke versi ${state.toVersion || 'terbaru'} tidak berhasil, jadi versi sebelumnya tetap dipakai.`;
+    const detail = [
+        state.reason ? `Penyebab: ${state.reason}` : '',
+        failedHard
+            ? `Periksa folder ${state.workDir} sebelum menghapus apa pun. Musik, wallpaper, dan simpanan Anda mungkin berada di sana.`
+            : 'Musik, wallpaper, dan simpanan Anda tetap di tempatnya. Anda dapat mencoba lagi dari jendela pembaruan atau mengunduh paket lengkap secara manual dari halaman rilis.',
+        state.logPath ? `Catatan teknis: ${state.logPath}` : ''
+    ].filter(Boolean).join('\n\n');
+    deps.dialog.showMessageBox({
+        type: failedHard ? 'error' : 'warning',
+        title: 'Pembaruan Aplikasi',
+        message,
+        detail,
+        buttons: ['OK']
+    }).catch(() => {});
+}
+
+function handleFullUpdateStartup() {
+    const { app } = deps;
+    let result;
+    try {
+        result = fullUpdate.handleStartup({
+            layout: installLayout,
+            // Tanda siap dipasang saat dokumen PERTAMA selesai dimuat, bukan saat
+            // `ready`: di titik itu main.js sudah berjalan sampai habis dan
+            // renderer hidup. Error top-level di main.js masih bisa muncul sesudah
+            // `ready`, dan versi rusak seperti itu harus berujung rollback.
+            whenAppReady: (cb) => {
+                const onContents = (event, contents) => {
+                    contents.once('did-finish-load', () => {
+                        if (!app.listeners('web-contents-created').includes(onContents)) return;
+                        app.removeListener('web-contents-created', onContents);
+                        cb();
+                    });
+                };
+                app.on('web-contents-created', onContents);
+            },
+            notify: (state) => { app.whenReady().then(() => showFullUpdateNotice(state)); }
+        });
+    } catch (e) {
+        console.error('[Updater] Pemeriksaan pembaruan penuh saat start gagal:', e.message);
+        return;
+    }
+    if (result.cleanup) {
+        startupCleanupTask = { run: result.cleanup, promise: null };
+        app.whenReady()
+            .then(() => new Promise((resolve) => setTimeout(resolve, 10000)))
+            .then(runStartupCleanup);
+    }
+    if (result.action !== 'none') console.log(`[Updater] Pembaruan penuh saat start: ${result.action}`);
+}
+
+// Tepat sekali, dari mana pun dipanggil duluan: jadwal sesudah start atau
+// persiapan paket baru yang tidak mau menunggu jadwal itu.
+function runStartupCleanup() {
+    if (!startupCleanupTask) return Promise.resolve();
+    if (!startupCleanupTask.promise) {
+        startupCleanupTask.promise = Promise.resolve()
+            .then(startupCleanupTask.run)
+            .catch((e) => console.warn('[Updater] Sisa pembaruan penuh belum bisa dibersihkan:', e.message));
+    }
+    return startupCleanupTask.promise;
+}
+
+// =============================================
 // Window penawaran update
 // =============================================
 function createUpdaterWindow() {
@@ -605,7 +768,12 @@ function createUpdaterWindow() {
             updaterWindow.webContents.send('updater:info', toRendererInfo(pendingUpdateInfo));
         }
     });
-    updaterWindow.on('closed', () => { updaterWindow = null; });
+    updaterWindow.on('closed', () => {
+        updaterWindow = null;
+        // Progres persiapan terikat ke jendela ini. Menutupnya berarti batal;
+        // potongan unduhan disimpan dan dilanjutkan pada percobaan berikutnya.
+        if (fullPrepareAbort) fullPrepareAbort.abort();
+    });
     return updaterWindow;
 }
 
@@ -632,6 +800,14 @@ function initUpdater(d) {
     deps = d;
     const { ipcMain, app, shell } = deps;
 
+    installLayout = fullUpdate.resolveInstallLayout({
+        appDir: deps.appDir,
+        execPath: process.execPath,
+        isPackaged: !!app.isPackaged,
+        platform: process.platform
+    });
+    handleFullUpdateStartup();
+
     // Versi lokal saat ini (untuk panel About / Settings)
     ipcMain.handle('updater:get-current', () => ({
         version: (deps.localManifest.app && deps.localManifest.app.version) || '0',
@@ -656,6 +832,23 @@ function initUpdater(d) {
             if (sender && !sender.isDestroyed()) sender.send('updater:progress', p);
         });
     });
+
+    // Tier-2: siapkan paket (unduh, verifikasi, ekstrak) dengan progres ke jendela.
+    ipcMain.handle('updater:full-prepare', async (event) => {
+        const sender = event.sender;
+        return await prepareFullUpdate((p) => {
+            if (sender && !sender.isDestroyed()) sender.send('updater:full-progress', p);
+        });
+    });
+
+    ipcMain.handle('updater:full-cancel', () => {
+        if (fullPrepareAbort) fullPrepareAbort.abort();
+        disarmFullInstall();
+        return { state: fullInstallState(pendingUpdateInfo) };
+    });
+
+    // Tutup aplikasi lalu pasang. Pemasangan sebenarnya di will-quit.
+    ipcMain.handle('updater:full-install', () => armFullInstall());
 
     // Restart aplikasi setelah update.
     ipcMain.on('updater:relaunch', () => {

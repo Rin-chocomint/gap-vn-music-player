@@ -1,14 +1,19 @@
 /**
  * update-hashes.js
  * Script untuk memperbarui hash di versions.json setelah pengembangan
- * 
+ *
  * Jalankan dengan: node update-hashes.js
+ *
+ * Saat rilis, sesudah ZIP dibangun dan ditandatangani:
+ *   node update-hashes.js --full-package dist\Gap-<versi>-win-x64.zip
+ * Mengisi app.fullPackage (nama, ukuran, SHA-256) untuk pembaruan penuh otomatis.
  */
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const klawSync = require('klaw-sync');
+const fullUpdate = require('./vn-engine/full-update');
 
 const VERSIONS_FILE = path.join(__dirname, 'versions.json');
 
@@ -132,6 +137,8 @@ function main() {
     console.log('\nMembangun manifest files lengkap...');
     versions.files = buildFilesManifest(versions);
 
+    dropStaleFullPackage(versions);
+
     // Simpan kembali
     console.log('\nMenyimpan versions.json...');
     try {
@@ -143,4 +150,78 @@ function main() {
     }
 }
 
-main();
+// app.fullPackage milik versi/build lain pasti menunjuk ZIP lama. Dibuang di sini
+// supaya rilis yang lupa diisi ulang jatuh ke jalur unduh manual dengan jelas,
+// bukan menawarkan pemasangan otomatis yang gagal di tengah jalan.
+function dropStaleFullPackage(versions) {
+    const app = versions.app || {};
+    const fp = app.fullPackage;
+    if (fp && (fp.version !== app.version || Number(fp.build) !== Number(app.build))) {
+        console.log(`\napp.fullPackage (${fp.asset}) milik rilis lain, dibuang.`);
+        delete app.fullPackage;
+    }
+    if (!app.fullPackage) {
+        console.log('\nSesudah ZIP rilis dibangun dan ditandatangani, isi paket lengkapnya dengan:');
+        console.log('  node update-hashes.js --full-package dist\\Gap-' + app.version + '-win-x64.zip');
+    }
+}
+
+// ZIP memuat versions.json, jadi hash ZIP baru diketahui sesudah ZIP jadi. Nilai
+// yang ditulis di sini memang tidak ikut masuk ZIP; updater membacanya dari
+// manifest di ref tag. Karena itu ZIP-nya diperiksa dulu: versi, build, dan daftar
+// hash berkas di dalamnya harus sama persis dengan versions.json di repo, kalau
+// tidak ZIP itu dibangun dari pohon kerja yang lain.
+async function fillFullPackage(zipArg, versionsFile = VERSIONS_FILE) {
+    const zipPath = path.resolve(zipArg);
+    const versions = JSON.parse(fs.readFileSync(versionsFile, 'utf-8'));
+    const app = versions.app || {};
+
+    const inspected = fullUpdate.inspectPackageZip(zipPath);
+    const pkgApp = (inspected.manifest && inspected.manifest.app) || {};
+    if (pkgApp.version !== app.version || Number(pkgApp.build) !== Number(app.build)) {
+        throw new Error(`ZIP berisi ${pkgApp.version} build ${pkgApp.build}, versions.json di repo ${app.version} build ${app.build}. Bangun ulang ZIP-nya.`);
+    }
+    if (JSON.stringify(inspected.manifest.files || {}) !== JSON.stringify(versions.files || {})) {
+        throw new Error('Daftar hash berkas di dalam ZIP berbeda dari versions.json. ZIP dibangun sebelum update-hashes terakhir; bangun ulang ZIP-nya.');
+    }
+
+    const fullPackage = {
+        asset: path.basename(zipPath),
+        size: fs.statSync(zipPath).size,
+        sha256: await fullUpdate.sha256File(zipPath),
+        unpackedSize: inspected.unpackedSize,
+        version: app.version,
+        build: Number(app.build)
+    };
+    const check = fullUpdate.readFullPackageMeta({ app: { ...app, fullPackage } });
+    if (!check.ok) throw new Error(check.reason);
+
+    versions.app.fullPackage = fullPackage;
+    fs.writeFileSync(versionsFile, JSON.stringify(versions, null, 4), 'utf-8');
+    console.log(`app.fullPackage diisi dari ${fullPackage.asset}:`);
+    console.log(`  ukuran       ${fullPackage.size} byte (${inspected.entryCount} entri, ${fullPackage.unpackedSize} byte terurai)`);
+    console.log(`  sha256       ${fullPackage.sha256}`);
+    console.log(`  folder atas  ${inspected.top}/`);
+    if (!app.requiresFullUpdate) {
+        console.log('  catatan      requiresFullUpdate false: pemasang yang sudah kompatibel tetap memakai Tier-1.');
+    }
+}
+
+if (require.main === module) {
+    const at = process.argv.indexOf('--full-package');
+    if (at !== -1) {
+        const zipArg = process.argv[at + 1];
+        if (!zipArg) {
+            console.error('Pakai: node update-hashes.js --full-package <berkas ZIP rilis>');
+            process.exit(1);
+        }
+        fillFullPackage(zipArg).catch((e) => {
+            console.error('Gagal mengisi app.fullPackage:', e.message);
+            process.exit(1);
+        });
+    } else {
+        main();
+    }
+}
+
+module.exports = { buildFilesManifest, dropStaleFullPackage, fillFullPackage };
