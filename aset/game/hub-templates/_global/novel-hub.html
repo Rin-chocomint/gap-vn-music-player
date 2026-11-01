@@ -799,11 +799,13 @@
                     return;
                 }
 
+                const NAMA_SLOT_KHUSUS = { auto: 'Auto Save', quick: 'Quick Save' };
                 slots.forEach(s => {
                     const slot = document.createElement('div');
                     slot.className = 'save-slot' + (s.isEmpty ? ' empty' : '');
+                    const judulSlot = NAMA_SLOT_KHUSUS[s.slotId] || ('Slot ' + s.slotId);
                     slot.innerHTML = `
-                        <div class="slot-title">Slot ${s.slotId}</div>
+                        <div class="slot-title">${judulSlot}</div>
                         <div class="slot-info">${s.isEmpty ? 'Kosong' : (s.chapter || 'Unknown') + ' — ' + (s.date || '')}</div>
                     `;
                     if (!s.isEmpty) {

@@ -1,0 +1,191 @@
+[
+  {
+    "type": "phase",
+    "name": "Persimpangan"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "background": "../scene_bg_1788521435125.jpeg",
+    "text": "Chapter dua menguji percabangan. Tiap pilihan yang dijawab menulis Auto Save."
+  },
+  {
+    "type": "set_var",
+    "name": "poin",
+    "op": "=",
+    "value": 0
+  },
+  {
+    "type": "choice",
+    "speaker": "Narator",
+    "text": "Ambil satu. Nilainya ditambahkan ke variabel poin.",
+    "autoDialogue": "narrator",
+    "choices": [
+      {
+        "text": "Tambah tiga poin",
+        "jump": "Cabang Tiga",
+        "setVariable": {
+          "name": "poin",
+          "op": "+=",
+          "value": 3
+        }
+      },
+      {
+        "text": "Tambah satu poin",
+        "jump": "Cabang Satu",
+        "setVariable": {
+          "name": "poin",
+          "op": "+=",
+          "value": 1
+        }
+      },
+      {
+        "text": "Lewati semuanya",
+        "jump": "##SKIP_ALL_LABEL##"
+      }
+    ]
+  },
+  {
+    "type": "label",
+    "name": "Cabang Tiga"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Cabang tiga. Poin sekarang {poin}."
+  },
+  {
+    "type": "choice",
+    "speaker": "Narator",
+    "text": "Sub-pilihan di dalam label.",
+    "choices": [
+      {
+        "text": "Ke sub-label A",
+        "jump": "Cabang Tiga.Sub A"
+      },
+      {
+        "text": "Ke sub-label B",
+        "jump": "Cabang Tiga.Sub B"
+      }
+    ]
+  },
+  {
+    "type": "label",
+    "name": "Cabang Tiga.Sub A"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Sub-label A. Sesudah ini kembali ke induk."
+  },
+  {
+    "type": "jump",
+    "target": "##FINISH_PARENT##"
+  },
+  {
+    "type": "label",
+    "name": "Cabang Tiga.Sub B"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Sub-label B. Sesudah ini kembali ke induk juga."
+  },
+  {
+    "type": "jump",
+    "target": "##FINISH_PARENT##"
+  },
+  {
+    "type": "jump",
+    "target": "fase:Ujian Waktu"
+  },
+  {
+    "type": "label",
+    "name": "Cabang Satu"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Cabang satu. Poin sekarang {poin}."
+  },
+  {
+    "type": "jump",
+    "target": "fase:Ujian Waktu"
+  },
+  {
+    "type": "phase",
+    "name": "Ujian Waktu"
+  },
+  {
+    "type": "choice",
+    "speaker": "Narator",
+    "text": "Pilih sebelum waktunya habis.",
+    "timeLimit": 6000,
+    "timeLimitLabel": "Sisa waktu",
+    "choices": [
+      {
+        "text": "Jawab cepat",
+        "jump": "Hasil Cepat"
+      },
+      {
+        "text": "Opsi khusus (butuh poin 3 atau lebih)",
+        "jump": "Hasil Khusus",
+        "condition": {
+          "var": "poin",
+          "op": ">=",
+          "value": 3
+        }
+      },
+      {
+        "text": "Diam saja",
+        "jump": "Hasil Diam",
+        "timeout": true
+      }
+    ]
+  },
+  {
+    "type": "label",
+    "name": "Hasil Cepat"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Kamu menjawab tepat waktu."
+  },
+  {
+    "type": "jump",
+    "target": "fase:Penutup Bab Dua"
+  },
+  {
+    "type": "label",
+    "name": "Hasil Khusus"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Opsi bersyarat terambil. Poin {poin}."
+  },
+  {
+    "type": "jump",
+    "target": "fase:Penutup Bab Dua"
+  },
+  {
+    "type": "label",
+    "name": "Hasil Diam"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Waktu habis, opsi timeout yang terambil."
+  },
+  {
+    "type": "phase",
+    "name": "Penutup Bab Dua",
+    "isEnding": true
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Chapter dua selesai dengan poin {poin}."
+  }
+]

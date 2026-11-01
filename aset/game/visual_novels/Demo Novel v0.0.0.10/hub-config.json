@@ -1,0 +1,91 @@
+{
+  "hubType": "custom",
+  "hubModeConfirmed": true,
+  "bootSequence": [],
+  "warningScreen": {
+    "enabled": false,
+    "text": "",
+    "style": "default"
+  },
+  "menu": {
+    "bgm": "",
+    "layout": "",
+    "items": [],
+    "background": {
+      "type": "",
+      "src": ""
+    }
+  },
+  "chapterConfig": {},
+  "credits": {
+    "lines": []
+  },
+  "playerProfile": {
+    "spriteSlots": 5,
+    "restrictions": {
+      "autoMode": true,
+      "skipMode": true
+    }
+  },
+  "codeScenes": true,
+  "hubPartials": true,
+  "_templateId": "panorama",
+  "scenes": [
+    {
+      "id": "hub_scene_splash_mtmvh2p5e4",
+      "name": "Splash",
+      "type": "splash",
+      "enabled": true,
+      "order": 10,
+      "render": "code"
+    },
+    {
+      "id": "hub_scene_warning_mtmvh2p5kf",
+      "name": "Peringatan",
+      "type": "warning",
+      "enabled": true,
+      "order": 21,
+      "render": "code",
+      "background": {
+        "type": "",
+        "src": "",
+        "overlay": 0.45
+      }
+    },
+    {
+      "id": "hub_scene_main_menu_mtmvh2p5f1",
+      "name": "Main Menu",
+      "type": "main_menu",
+      "enabled": true,
+      "order": 32,
+      "render": "code",
+      "background": {
+        "type": "image",
+        "src": "scene_bg_1788521435125.jpeg",
+        "overlay": 0.45
+      }
+    },
+    {
+      "id": "hub_scene_info_mtmvh2p5cq",
+      "name": "Info Novel",
+      "type": "info",
+      "enabled": true,
+      "order": 43,
+      "render": "code"
+    },
+    {
+      "id": "hub_scene_credits_mtmvh2p572",
+      "name": "Credits",
+      "type": "credits",
+      "enabled": true,
+      "order": 54,
+      "render": "code"
+    }
+  ],
+  "sceneFlow": {
+    "startSceneId": "hub_scene_splash_mtmvh2p5e4",
+    "transitions": []
+  },
+  "_configVersion": 3,
+  "schemaVersion": 2
+}

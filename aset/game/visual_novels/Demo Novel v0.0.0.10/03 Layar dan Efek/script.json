@@ -1,0 +1,73 @@
+[
+  {
+    "type": "phase",
+    "name": "Efek"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "background": "../scene_bg_1788521435125.jpeg",
+    "text": "Chapter tiga menguji efek dan pergantian layar."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Layar akan bergetar sekarang.",
+    "specialEvent": {
+      "type": "shake_window",
+      "duration": 600
+    }
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Efek yang MEMBLOKIR: cerita tidak boleh maju sampai efeknya usai.",
+    "specialEvent": {
+      "type": "glitch_screen",
+      "duration": 1200,
+      "wait": true
+    }
+  },
+  {
+    "type": "scene",
+    "sceneType": "text_screen",
+    "text": "Layar teks pertama.",
+    "duration": 2000,
+    "transition": "fade_black",
+    "transitionOut": "fade_black",
+    "persistBackground": false
+  },
+  {
+    "type": "scene",
+    "sceneType": "text_screen",
+    "text": "Layar teks kedua, transisinya disambung dari yang pertama.",
+    "duration": 2000,
+    "transition": "fade_black"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "background": "../scene_bg_1788521435125.jpeg",
+    "text": "Kembali ke panggung. Latar dipasang ulang di sini.",
+    "transition": "fade_white"
+  },
+  {
+    "type": "custom",
+    "command": "buka_galeri"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Galeri sudah ditutup, cerita lanjut."
+  },
+  {
+    "type": "phase",
+    "name": "Penutup Bab Tiga",
+    "isEnding": true
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Chapter tiga selesai."
+  }
+]

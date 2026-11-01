@@ -1,0 +1,164 @@
+<!doctype html>
+<!-- ==================================================================
+     STRUKTUR HUB — cara engine membaca berkas ini
+
+     Berkas ini DIRAKIT otomatis dari potongan per-scene. Jangan disunting
+     langsung (akan ditimpa saat dirakit ulang). Tempat menyunting:
+       - hub/scenes/<id>.html : markup tiap scene (satu berkas = satu scene)
+       - hub.css              : gaya tampilan (berlaku global)
+       - hub.js               : logika kustom (global; lihat komentar di sana)
+
+     PEMETAAN SCENE (inti & wajib):
+     Tiap scene Hub adalah SATU <section> dengan dua atribut penanda:
+       - data-scene-id="..."   ID unik. Inilah yang dipakai engine untuk
+                               MENGELOMPOKKAN & membedakan satu scene dari
+                               lainnya (dan memetakannya ke berkas partial).
+       - data-scene-type="..." Peran scene + perilaku runtime:
+           splash    layar pembuka; auto-lanjut (atau klik) ke berikutnya
+           warning   peringatan konten; menunggu tombol data-action="continue"
+           main_menu menu utama (layar terminal)
+           info      info/sinopsis novel (layar terminal)
+           credits   daftar kredit
+           blank     kanvas bebas
+     Runtime menampilkan SATU scene aktif: scene boot (splash/warning) tampil
+     berurutan dulu, lalu berhenti di scene terminal (main_menu - info - terakhir).
+     Tanpa pembungkus <section data-scene-id/type> yang benar, engine tidak bisa
+     mengenali, mengurutkan, atau menampilkan scene; karena itu pemetaan ini wajib.
+
+     PENANDA DI DALAM SCENE:
+       - data-node="nama"  menandai elemen sebagai node anak scene; tampil
+                           terstruktur di editor (tree) untuk navigasi.
+       - data-action="..." tombol terhubung engine: start | chapter-select |
+                           exit | continue | back.
+       - data-bind="..."   isi teks otomatis dari metadata novel: title |
+                           storyDesc | description | genre | author |
+                           illustrator | vnMapper | version.
+     ================================================================== -->
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Demo Novel v0.0.0.10</title>
+  <link rel="stylesheet" href="novel-font.css">
+  <link rel="stylesheet" href="hub.css">
+</head>
+<body>
+  <div id="hub-root">
+<!-- ===== Scene: Splash (splash) =====
+     Layar pembuka. Blok judul naik ke tengah-kanan; pita menu belum ada.
+     Auto-lanjut sesuai data-duration (ms) atau klik untuk skip. -->
+    <section class="hub-scene hub-scene-boot pn-splash" data-scene-id="hub_scene_splash_mtmvh2p5e4" data-scene-type="splash" data-scene-name="Splash" data-duration="3000">
+      <img class="pn-art" data-node="artwork" data-bind-asset alt="">
+      <div class="pn-shade"></div>
+      <section class="pn-title-block" data-node="content">
+        <small class="pn-kicker">Visual Novel</small>
+        <h1 class="pn-title" data-node="title" data-bind="title">Visual Novel</h1>
+        <div class="pn-hairline"></div>
+        <p class="pn-tagline" data-node="tagline" data-bind="storyDesc"></p>
+      </section>
+      <p class="pn-skip" data-node="skip-hint">Klik untuk lanjut &rarr;</p>
+    </section>
+
+<!-- ===== Scene: Peringatan (warning) =====
+     Peringatan konten. Tombol data-action="continue" melanjutkan ke menu. -->
+    <section class="hub-scene hub-scene-boot pn-warning" data-scene-id="hub_scene_warning_mtmvh2p5kf" data-scene-type="warning" data-scene-name="Peringatan">
+      <div class="pn-shade"></div>
+      <div class="pn-panel" data-node="content">
+        <h1 class="pn-title" data-node="title">Peringatan Konten</h1>
+        <div class="pn-hairline"></div>
+        <p class="pn-prose" data-node="text">Novel ini mengandung konten yang mungkin sensitif. Disarankan untuk pembaca dewasa. Lanjutkan hanya bila kamu setuju.</p>
+        <button type="button" class="pn-btn" data-node="continue-btn" data-action="continue">Saya Mengerti</button>
+      </div>
+    </section>
+
+<!-- ===== Scene: Main Menu (main_menu) =====
+     Menu utama (layar terminal). Judul rata KANAN di sepertiga atas; menu
+     berbaris MELINTANG sebagai pita di dekat dasar layar. Cover diisi engine
+     lewat data-bind-asset. Tombol ditangani engine via data-action. -->
+    <section class="hub-scene pn-menu-scene" data-scene-id="hub_scene_main_menu_mtmvh2p5f1" data-scene-type="main_menu" data-scene-name="Main Menu" style="background-image: linear-gradient(rgba(0,0,0,0.45), rgba(0,0,0,0.45)), url('scene_bg_1788521435125.jpeg'); background-size: cover; background-position: center; background-repeat: no-repeat;">
+      <img class="pn-art" data-node="artwork" data-bind-asset alt="">
+      <div class="pn-shade"></div>
+
+      <div class="pn-meta" data-node="corner-meta">Menu Utama</div>
+
+      <section class="pn-title-block" data-node="stage">
+        <small class="pn-kicker">Visual Novel</small>
+        <h1 class="pn-title" data-node="title" data-bind="title">Visual Novel</h1>
+        <div class="pn-hairline"></div>
+        <p class="pn-tagline" data-node="tagline" data-bind="storyDesc"></p>
+      </section>
+
+      <nav class="pn-bar" data-node="actions">
+        <button type="button" class="pn-item" data-node="start-btn" data-action="start">Mulai</button>
+        <button type="button" class="pn-item" data-node="chapter-btn" data-action="chapter-select">Chapter</button>
+        <button type="button" class="pn-item" data-node="info-btn" data-action="goto" data-target="hub_scene_info_mtmvh2p5cq">Tentang</button>
+        <button type="button" class="pn-item" data-node="credits-btn" data-action="goto" data-target="hub_scene_credits_mtmvh2p572">Credits</button>
+        <button type="button" class="pn-item" data-node="exit-btn" data-action="exit">Keluar</button>
+      </nav>
+
+      <div class="pn-foot" data-node="foot"><span data-bind="version">&mdash;</span></div>
+    </section>
+
+<!-- ===== Scene: Info Novel (info) =====
+     Info/sinopsis novel (layar terminal). Dicapai dari menu via goto,
+     kembali via back. Nilainya terisi otomatis dari Profil Novel. -->
+    <section class="hub-scene pn-info" data-scene-id="hub_scene_info_mtmvh2p5cq" data-scene-type="info" data-scene-name="Info Novel">
+      <img class="pn-art" data-node="artwork" data-bind-asset alt="">
+      <div class="pn-shade"></div>
+      <div class="pn-panel" data-node="content">
+        <h1 class="pn-title" data-node="title" data-bind="title">Tentang Novel</h1>
+        <div class="pn-hairline"></div>
+        <p class="pn-prose" data-node="desc" data-bind="description">Sinopsis novel akan tampil di sini dari Profil Novel.</p>
+        <dl class="pn-dl" data-node="meta">
+          <dt>Genre</dt><dd data-bind="genre">&mdash;</dd>
+          <dt>Penulis</dt><dd data-bind="author">&mdash;</dd>
+          <dt>Ilustrator</dt><dd data-bind="illustrator">&mdash;</dd>
+          <dt>VN Mapper</dt><dd data-bind="vnMapper">&mdash;</dd>
+          <dt>Versi</dt><dd data-bind="version">&mdash;</dd>
+        </dl>
+        <button type="button" class="pn-btn" data-node="back-btn" data-action="back">&larr; Kembali</button>
+      </div>
+    </section>
+
+<!-- ===== Scene: Credits (credits) =====
+     Daftar kredit. Dicapai dari menu via goto, kembali via back. -->
+    <section class="hub-scene pn-credits-scene" data-scene-id="hub_scene_credits_mtmvh2p572" data-scene-type="credits" data-scene-name="Credits">
+      <div class="pn-shade"></div>
+      <div class="pn-panel" data-node="content">
+        <h1 class="pn-title" data-node="title">Credits</h1>
+        <div class="pn-hairline"></div>
+        <div class="pn-credits" data-node="lines">
+          <p>Cerita &amp; Naskah &mdash; <span data-bind="author">&mdash;</span></p>
+          <p>Ilustrasi &mdash; <span data-bind="illustrator">&mdash;</span></p>
+          <p>VN Mapper &mdash; <span data-bind="vnMapper">&mdash;</span></p>
+        </div>
+        <button type="button" class="pn-btn" data-node="back-btn" data-action="back">&larr; Kembali</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- Runtime konvensi hub (alur scene, data-bind, data-action) disuntik engine
+       dari berkas bersama vn-hub-runtime.js — tidak ditanam di sini agar perbaikan
+       engine menyebar tanpa perlu menulis ulang hub.html. Penanda di bawah memberi
+       tahu engine bahwa hub ini memakai runtime eksternal tsb.
+       Blok kedua = bootstrap ANTI-FLASH: mengaktifkan scene boot pertama (atau
+       terminal) SEBELUM first paint, supaya latar #hub-root / scene lain tidak
+       sempat terlihat selama jeda injeksi runtime. Runtime lalu mengadopsi scene
+       yang sudah aktif ini (tidak dobel). -->
+  <script>
+    window.__VN_HUB_EXTERNAL_RUNTIME__ = 1;
+    (function () {
+      if (document.querySelector(".hub-scene.active")) return;
+      var s = document.querySelector(".hub-scene.hub-scene-boot:not([data-disabled=\"true\"])");
+      if (!s) {
+        var all = document.querySelectorAll(".hub-scene:not([data-disabled=\"true\"])");
+        for (var i = 0; i < all.length && !s; i++) if (all[i].getAttribute("data-scene-type") === "main_menu") s = all[i];
+        for (var j = 0; j < all.length && !s; j++) if (all[j].getAttribute("data-scene-type") === "info") s = all[j];
+        if (!s && all.length) s = all[all.length - 1];
+      }
+      if (s) s.classList.add("active");
+    })();
+  </script>
+  <script src="hub.js"></script>
+</body>
+</html>

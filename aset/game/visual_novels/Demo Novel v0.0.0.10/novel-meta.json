@@ -1,0 +1,20 @@
+{
+  "id": "aa217256-8da4-4da7-a6fd-34b525ff1653",
+  "title": "Demo Novel v0.0.0.10",
+  "storyDesc": "Showcase beberapa kemampuan baru",
+  "description": "Novel untuk testing dan showcase....",
+  "genre": "School",
+  "author": "Rd chocomint",
+  "illustrator": "-",
+  "vnMapper": "Rd chocomint",
+  "cover": "cover.jpeg",
+  "promotionalVideo": "",
+  "version": "",
+  "createdAt": "2026-09-04T11:28:53.450Z",
+  "editorState": {
+    "newNovelOnboarding": {
+      "createdForId": "aa217256-8da4-4da7-a6fd-34b525ff1653",
+      "shownAt": "2026-09-04T11:28:53.878Z"
+    }
+  }
+}

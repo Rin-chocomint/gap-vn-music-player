@@ -1,0 +1,20 @@
+[
+  {
+    "folder": "01 Dasar dan Fase",
+    "title": "Bab 1: Dasar dan Fase",
+    "desc": "Fase, tag teks, input nama, dan rentang panjang untuk skip.",
+    "order": 1
+  },
+  {
+    "folder": "02 Pilihan dan Variabel",
+    "title": "Bab 2: Pilihan dan Variabel",
+    "desc": "Percabangan, opsi bersyarat, dan pilihan bertimer.",
+    "order": 2
+  },
+  {
+    "folder": "03 Layar dan Efek",
+    "title": "Bab 3: Layar dan Efek",
+    "desc": "Efek khusus, transisi bersambung, dan galeri.",
+    "order": 3
+  }
+]

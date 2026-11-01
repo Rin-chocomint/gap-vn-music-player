@@ -1,0 +1,146 @@
+[
+  {
+    "type": "phase",
+    "name": "Pembuka"
+  },
+  {
+    "type": "scene",
+    "sceneType": "text_screen",
+    "text": "Chapter satu: dasar naskah.",
+    "duration": 2500,
+    "transition": "fade_black"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "background": "../scene_bg_1788521435125.jpeg",
+    "text": "Latar dipasang di entri ini dan menempel sampai ada yang menggantinya.",
+    "transition": "fade_black"
+  },
+  {
+    "type": "custom",
+    "command": "kartu_judul",
+    "params": "{\"judul\":\"Bab Satu\",\"sub\":\"dasar naskah\",\"durasi\":2000}"
+  },
+  {
+    "type": "choice",
+    "inputType": "text",
+    "speaker": "Narator",
+    "text": "Siapa namamu?",
+    "variable": "nama",
+    "defaultValue": "Pemain",
+    "placeholder": "ketik nama",
+    "maxLength": 16,
+    "submitLabel": "Lanjut"
+  },
+  {
+    "type": "set_var",
+    "name": "afeksi",
+    "op": "=",
+    "value": 0
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Halo, {nama}. Namamu barusan disimpan ke variabel cerita."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Jeda menunggu klik di tengah baris:[w] dan lanjutannya."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Jeda setengah detik:[w=0.5] lalu lanjut sendiri."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris ini melanjutkan diri sendiri tanpa menunggu.[nw]"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "[cps=60]Baris ini mengetik enam puluh karakter per detik.[/cps] Kembali normal."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Gaya teks: [i]miring[/i], [b]tebal[/b], [s]coret[/s], [u]garis bawah[/u]."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Warna: [color=#ffcc66]kuning[/color]. Ukuran: [size=+6]lebih besar[/size]."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Kurung siku literal ditulis [[begini]] supaya tidak dikira tag."
+  },
+  {
+    "type": "phase",
+    "name": "Rentang Panjang"
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos satu. Tak ada tag, tak ada aset, murni teks."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos dua."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos tiga."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos empat."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos lima."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos enam."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos tujuh."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos delapan."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos sembilan."
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Baris polos sepuluh."
+  },
+  {
+    "type": "phase",
+    "name": "Tutup Bab Satu",
+    "isEnding": true
+  },
+  {
+    "type": "dialogue",
+    "speaker": "Narator",
+    "text": "Chapter satu selesai. Layar akhir seharusnya muncul sesudah baris ini."
+  }
+]
