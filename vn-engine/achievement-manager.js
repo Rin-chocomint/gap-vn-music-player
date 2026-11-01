@@ -24,6 +24,8 @@ const path = require('path');
 const fs = require('fs');
 const { validatePathComponent, resolvePathWithinRoot } = require('./path-utils');
 const { atomicWriteFileSync } = require('./atomic-writer');
+const progressGate = require('./progress-gate');
+const { createNovelWriteScope } = require('./novel-write-scope');
 
 /**
  * Hitung pencapaian yang sudah terbuka. PEMBACAAN MURNI — tidak menyapu
@@ -55,7 +57,16 @@ function hitungPencapaian(novelPath) {
     }
 }
 
-function registerHandlers({ ipcMain, visualNovelsDirectory }) {
+function registerHandlers({ ipcMain, visualNovelsDirectory, chapterCoordinator }) {
+    // Definisi achievement milik kreator ikut koordinator perakitan yang SAMA dengan
+    // writer novel lain (VN-07 C3D). Dirakit sebelum handler mana pun: tanpa
+    // koordinator yang lengkap tidak ada yang terpasang, termasuk handler state pemain
+    // di bawah yang sendiri tidak mengambil lock.
+    const defsScope = createNovelWriteScope({
+        coordinator: chapterCoordinator,
+        visualNovelsRoot: visualNovelsDirectory,
+        owner: 'achievement-manager.registerHandlers'
+    });
 
     function _novelPath(novelTitle) {
         if (!novelTitle) return null;
@@ -74,6 +85,17 @@ function registerHandlers({ ipcMain, visualNovelsDirectory }) {
             console.error('[Achievements] achievements.json tidak valid, diabaikan:', e.message);
             return [];
         }
+    }
+
+    // Pembacaan state yang sadar overlay preview. Tanpa ini unlock sementara
+    // tidak pernah terlihat oleh daftar yang dirender preview itu sendiri.
+    // Sentuhan pertama membekukan dokumennya (lihat preview-overlay.js): daftar
+    // yang dibuka dua kali dalam satu preview tidak boleh berubah isinya cuma
+    // karena pemain di window sebelah membuka achievement.
+    function _readStateFor(overlay, novelTitle, novelPath) {
+        if (!overlay) return _readState(novelPath);
+        const doc = overlay.readOrCapture(novelTitle, 'achievements-state', () => _readState(novelPath));
+        return { unlocked: (doc && doc.unlocked) || {} };
     }
 
     function _readState(novelPath) {
@@ -97,34 +119,59 @@ function registerHandlers({ ipcMain, visualNovelsDirectory }) {
         );
     }
 
-    // Gabungan flag persisten yang bisa dijadikan syarat unlockFlag:
-    // hub-flags.json (eksplisit via set_hub_flag) + story-vars.json (snapshot
-    // variabel sesi terakhir; menang bila key sama — nilai paling segar).
-    function _readFlagsAndVars(novelPath) {
-        const out = {};
+    function _diskHubFlags(novelPath) {
         try {
             const p = path.join(novelPath, 'hub-flags.json');
-            if (fs.existsSync(p)) {
-                const d = JSON.parse(fs.readFileSync(p, 'utf-8'));
-                Object.assign(out, (d && typeof d.flags === 'object' && d.flags) || {});
-            }
-        } catch (e) { /* korup — lewati */ }
+            if (!fs.existsSync(p)) return { flags: {} };
+            const d = JSON.parse(fs.readFileSync(p, 'utf-8'));
+            return { flags: (d && typeof d.flags === 'object' && d.flags) || {} };
+        } catch (e) { return { flags: {} }; }   // korup, dianggap kosong
+    }
+
+    function _diskStoryVars(novelPath) {
         try {
             const p = path.join(novelPath, 'story-vars.json');
-            if (fs.existsSync(p)) {
-                const d = JSON.parse(fs.readFileSync(p, 'utf-8'));
-                Object.assign(out, (d && typeof d.vars === 'object' && d.vars) || {});
-            }
-        } catch (e) { /* korup — lewati */ }
+            if (!fs.existsSync(p)) return { vars: {} };
+            const d = JSON.parse(fs.readFileSync(p, 'utf-8'));
+            return { vars: (d && typeof d.vars === 'object' && d.vars) || {} };
+        } catch (e) { return { vars: {} }; }
+    }
+
+    // Gabungan flag persisten yang bisa dijadikan syarat unlockFlag:
+    // hub-flags.json (eksplisit via set_hub_flag) + story-vars.json (snapshot
+    // variabel sesi terakhir; menang bila key sama, nilai paling segar).
+    //
+    // Lewat overlay yang sama dengan pembacanya yang lain saat preview. Syarat
+    // yang dibaca langsung dari disk membuat sweep preview menilai flag milik
+    // pemain, bukan flag yang barusan diset di preview itu: kreator men-set flag
+    // pemicunya, membuka Extras, dan achievement-nya tetap terkunci tanpa alasan
+    // yang kelihatan.
+    function _readFlagsAndVars(overlay, novelTitle, novelPath) {
+        const out = {};
+        const hubDoc = overlay
+            ? overlay.readOrCapture(novelTitle, 'hub-flags', () => _diskHubFlags(novelPath))
+            : _diskHubFlags(novelPath);
+        Object.assign(out, (hubDoc && hubDoc.flags) || {});
+        const varsDoc = overlay
+            ? overlay.readOrCapture(novelTitle, 'story-vars', () => _diskStoryVars(novelPath))
+            : _diskStoryVars(novelPath);
+        Object.assign(out, (varsDoc && varsDoc.vars) || {});
         return out;
     }
 
     // Lazy sweep: unlock semua def ber-unlockFlag yang flag-nya truthy.
     // Return array def yang BARU ter-unlock pada panggilan ini.
-    function _sweepAutoUnlocks(novelPath, defs, state) {
+    //
+    // Preview ikut menyapu, tapi hasilnya mendarat di overlay. Dulu sweep preview
+    // dimatikan sepenuhnya dengan alasan "melihat bukan memainkan", dan itu benar
+    // untuk panel Extras milik editor (sweep:false). Untuk preview yang sedang
+    // MEMAINKAN novelnya, mematikannya berarti satu-satunya jalur unlock otomatis
+    // tidak pernah bisa dicoba sebelum dirilis: kreator harus menebak apakah
+    // unlockFlag-nya benar.
+    function _sweepAutoUnlocks(overlay, novelTitle, novelPath, defs, state) {
         const flagged = defs.filter((d) => d.unlockFlag && !state.unlocked[d.id]);
         if (flagged.length === 0) return [];
-        const flags = _readFlagsAndVars(novelPath);
+        const flags = _readFlagsAndVars(overlay, novelTitle, novelPath);
         const newly = [];
         flagged.forEach((d) => {
             if (flags[d.unlockFlag]) {
@@ -133,8 +180,10 @@ function registerHandlers({ ipcMain, visualNovelsDirectory }) {
             }
         });
         if (newly.length > 0) {
-            _writeState(novelPath, state);
-            console.log(`[Achievements] Auto-unlock ${newly.length} achievement:`, newly.map((d) => d.id).join(', '));
+            if (overlay) overlay.writeDoc(novelTitle, 'achievements-state', state);
+            else _writeState(novelPath, state);
+            console.log(`[Achievements] Auto-unlock ${newly.length} achievement${overlay ? ' (preview)' : ''}:`,
+                newly.map((d) => d.id).join(', '));
         }
         return newly;
     }
@@ -146,9 +195,20 @@ function registerHandlers({ ipcMain, visualNovelsDirectory }) {
         try {
             const novelPath = _novelPath(novelTitle);
             if (!novelPath || !fs.existsSync(novelPath)) return { success: false, message: 'Novel tidak ditemukan.' };
+            const overlay = progressGate.overlayFromSender(event);
             const defs = _readDefs(novelPath);
-            const state = _readState(novelPath);
-            const newlyUnlocked = sweep ? _sweepAutoUnlocks(novelPath, defs, state) : [];
+            const state = _readStateFor(overlay, novelTitle, novelPath);
+            // Sweep itu penulis, bukan pembaca: ia meng-unlock apa pun yang
+            // flag-nya sudah truthy lalu menyimpannya. Gerbangnya menentukan KE
+            // MANA hasilnya ditulis, bukan apakah sweep-nya boleh berjalan:
+            // preview menyimpannya di overlay, gameplay di berkas progres. Preview
+            // tanpa overlay (belum terpasang) tidak menyapu sama sekali; menyapu ke
+            // disk dari sana persis kebocoran yang sedang dijaga.
+            const canWriteToDisk = progressGate.allowWriteFrom(event, 'achievements-state.json (sweep)');
+            const canSweep = sweep && (canWriteToDisk || !!overlay);
+            const newlyUnlocked = canSweep
+                ? _sweepAutoUnlocks(overlay, novelTitle, novelPath, defs, state)
+                : [];
             return {
                 success: true,
                 achievements: defs.map((d) => ({
@@ -163,11 +223,29 @@ function registerHandlers({ ipcMain, visualNovelsDirectory }) {
         }
     });
 
-    ipcMain.handle('achievements:unlock', async (event, { novelTitle, id } = {}) => {
+    // Fungsi bernama: player terisolasi (VN-06 C2) memanggilnya dengan judul dari
+    // pendaftaran main dan pengirim dokumen terikat.
+    async function unlockAchievement(event, { novelTitle, id } = {}) {
         try {
             const novelPath = _novelPath(novelTitle);
             if (!novelPath || !fs.existsSync(novelPath)) return { success: false, message: 'Novel tidak ditemukan.' };
             if (typeof id !== 'string' || !id) return { success: false, message: 'id achievement wajib diisi.' };
+            // Dijawab seperti "sudah pernah terbuka", bukan gagal: preview yang
+            // melewati command unlock memang tidak boleh meninggalkan bekas, dan
+            // kreator tidak sedang melihat kerusakan apa pun.
+            const overlay = progressGate.overlayFromSender(event);
+            if (!progressGate.allowWriteFrom(event, 'achievements-state.json (unlock)')) {
+                // Ditahan dari disk, tapi dicatat di overlay: preview yang membuka
+                // achievement harus melihatnya terbuka saat daftarnya dirender ulang.
+                const shadow = _readStateFor(overlay, novelTitle, novelPath);
+                const already = !!shadow.unlocked[id];
+                if (!already && overlay) {
+                    shadow.unlocked[id] = new Date().toISOString();
+                    overlay.writeDoc(novelTitle, 'achievements-state', shadow);
+                }
+                return { success: true, newlyUnlocked: !already, skipped: 'preview',
+                    def: _readDefs(novelPath).find((d) => d.id === id) || null };
+            }
             const defs = _readDefs(novelPath);
             const def = defs.find((d) => d.id === id) || null;
             if (!def) {
@@ -186,12 +264,20 @@ function registerHandlers({ ipcMain, visualNovelsDirectory }) {
         } catch (error) {
             return { success: false, message: error.message };
         }
-    });
+    }
+    ipcMain.handle('achievements:unlock', unlockAchievement);
 
     ipcMain.handle('achievements:reset', async (event, { novelTitle } = {}) => {
         try {
             const novelPath = _novelPath(novelTitle);
             if (!novelPath) return { success: false, message: 'Novel tidak ditemukan.' };
+            const overlay = progressGate.overlayFromSender(event);
+            if (!progressGate.allowWriteFrom(event, 'achievements-state.json (reset)')) {
+                // Nisan, bukan sekadar dikosongkan: pembacaan berikutnya tidak boleh
+                // jatuh ke disk dan menghidupkan lagi apa yang barusan direset.
+                if (overlay) overlay.removeDoc(novelTitle, 'achievements-state');
+                return { success: true, skipped: 'preview', message: 'Reset dilewati: preview aktif.' };
+            }
             const p = path.join(novelPath, 'achievements-state.json');
             if (fs.existsSync(p)) fs.unlinkSync(p);
             return { success: true, message: 'Progres achievement direset.' };
@@ -202,47 +288,59 @@ function registerHandlers({ ipcMain, visualNovelsDirectory }) {
 
     // Editor CRUD: tulis achievements.json. Merge baseline per-id agar field
     // yang tak dimodel UI editor (dari versi mendatang) tidak hilang.
+    //
+    // Lock diambil sebelum baseline dibaca: merge yang membaca berkas lama di luar
+    // lease bisa menimpa balik isi yang barusan ditulis writer lain. Penghapusan
+    // saat daftar kosong juga mutasi, jadi ikut ditahan.
     ipcMain.handle('achievements:save-defs', async (event, { novelTitle, defs } = {}) => {
         try {
             const novelPath = _novelPath(novelTitle);
             if (!novelPath || !fs.existsSync(novelPath)) return { success: false, message: 'Novel tidak ditemukan.' };
             if (!Array.isArray(defs)) return { success: false, message: 'Format defs tidak valid (harus array).' };
 
-            const oldById = {};
-            _readDefs(novelPath).forEach((d) => { oldById[d.id] = d; });
-
-            const seen = new Set();
-            const finalDefs = [];
-            for (const d of defs) {
-                if (!d || typeof d.id !== 'string' || !d.id.trim()) continue;
-                const id = d.id.trim();
-                if (seen.has(id)) return { success: false, message: `id duplikat: "${id}".` };
-                seen.add(id);
-                const merged = Object.assign({}, oldById[id] || {});
-                merged.id = id;
-                ['title', 'desc', 'icon', 'unlockFlag'].forEach((k) => {
-                    const v = typeof d[k] === 'string' ? d[k].trim() : '';
-                    if (v) merged[k] = v; else delete merged[k];
-                });
-                if (d.hidden) merged.hidden = true; else delete merged.hidden;
-                if (!merged.title) merged.title = id; // judul minimal = id
-                finalDefs.push(merged);
-            }
-
             const p = resolvePathWithinRoot(novelPath, 'achievements.json');
-            if (finalDefs.length === 0) {
-                // Daftar dikosongkan = fitur dimatikan → hapus file (back-compat NFR-1:
-                // novel tanpa achievements.json tidak berubah perilaku sama sekali).
-                if (fs.existsSync(p)) fs.unlinkSync(p);
-                return { success: true, message: 'achievements.json dihapus (daftar kosong).', count: 0 };
+            const held = defsScope.hold('Daftar achievement tidak disimpan', { novels: [novelPath], files: [p] });
+            if (held.refusal) return held.refusal;
+            try {
+                const oldById = {};
+                _readDefs(novelPath).forEach((d) => { oldById[d.id] = d; });
+
+                const seen = new Set();
+                const finalDefs = [];
+                for (const d of defs) {
+                    if (!d || typeof d.id !== 'string' || !d.id.trim()) continue;
+                    const id = d.id.trim();
+                    if (seen.has(id)) return { success: false, message: `id duplikat: "${id}".` };
+                    seen.add(id);
+                    const merged = Object.assign({}, oldById[id] || {});
+                    merged.id = id;
+                    ['title', 'desc', 'icon', 'unlockFlag'].forEach((k) => {
+                        const v = typeof d[k] === 'string' ? d[k].trim() : '';
+                        if (v) merged[k] = v; else delete merged[k];
+                    });
+                    if (d.hidden) merged.hidden = true; else delete merged.hidden;
+                    if (!merged.title) merged.title = id; // judul minimal = id
+                    finalDefs.push(merged);
+                }
+
+                if (finalDefs.length === 0) {
+                    // Daftar dikosongkan = fitur dimatikan → hapus file (back-compat NFR-1:
+                    // novel tanpa achievements.json tidak berubah perilaku sama sekali).
+                    if (fs.existsSync(p)) fs.unlinkSync(p);
+                    return { success: true, message: 'achievements.json dihapus (daftar kosong).', count: 0 };
+                }
+                atomicWriteFileSync(p, JSON.stringify(finalDefs, null, 2), { encoding: 'utf8' });
+                console.log(`[Achievements] achievements.json disimpan untuk '${novelTitle}' (${finalDefs.length} definisi).`);
+                return { success: true, message: `${finalDefs.length} achievement tersimpan.`, count: finalDefs.length };
+            } finally {
+                held.lease.release();
             }
-            atomicWriteFileSync(p, JSON.stringify(finalDefs, null, 2), { encoding: 'utf8' });
-            console.log(`[Achievements] achievements.json disimpan untuk '${novelTitle}' (${finalDefs.length} definisi).`);
-            return { success: true, message: `${finalDefs.length} achievement tersimpan.`, count: finalDefs.length };
         } catch (error) {
             return { success: false, message: error.message };
         }
     });
+
+    return Object.freeze({ unlockAchievement });
 }
 
 module.exports = { registerHandlers, hitungPencapaian };

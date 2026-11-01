@@ -986,24 +986,69 @@ function compileLegacyConfigToScenes(config) {
     return scenes;
 }
 
+function _hasLocalHub(novelPath) {
+    return fs.existsSync(path.join(novelPath, 'hub.html')) || fs.existsSync(path.join(novelPath, 'index.html'));
+}
+
+function _isDirectory(p) {
+    try { return fs.statSync(p).isDirectory(); } catch (e) { return false; }
+}
+
+// Yang ditulis materialisasi: partial di hub/scenes, lalu hub.html/css/js. Folder
+// partial disebut sendiri karena junction ke novel lain tidak tercakup lock novel ini.
+function localHubWriteScope(novelPath) {
+    return {
+        novels: [novelPath],
+        chapters: [partialsDir(novelPath)],
+        files: ['hub.html', 'hub.css', 'hub.js'].map(function (name) { return hubFilePath(novelPath, name); })
+    };
+}
+
 /**
  * Pastikan novel punya hub LOKAL yang bisa di-boot. Tidak melakukan apa-apa bila
  * `hub.html` atau `index.html` sudah ada. Untuk novel "Generated" lama tanpa file
- * lokal, materialisasi `hub.html` (gaya scaffold code-first) dari hub-config —
+ * lokal, materialisasi `hub.html` (gaya scaffold code-first) dari hub-config,
  * sehingga engine mem-boot file milik novel itu sendiri, bukan novel-hub.html global.
  * Idempoten & non-destruktif (tidak menimpa file yang sudah ada).
- * @returns {boolean} true bila materialisasi dilakukan.
+ *
+ * Satu-satunya fungsi modul ini yang mengambil lock sendiri (VN-07 C3D). Pemanggilnya
+ * runtime saat hub dibuka dan preview hub, bukan writer authoring, jadi tidak ada lease
+ * yang bisa dititipkan. Lock novel + folder partial diambil lewat `scope` perakitan
+ * sebelum menulis, lalu keberadaan hub diperiksa ulang di bawahnya. Jangan dipanggil
+ * dari dalam lease writer lain: lock yang sama menolak pemegangnya sendiri.
+ *
+ * @param {{title?:string, scope:object}} opts `scope` dari createNovelWriteScope perakitan
+ * @returns {{materialized:boolean, refusal?:object}} `refusal` = ditahan, tidak ada yang
+ *   ditulis. Pemanggil jatuh ke renderer global yang baca-saja dan mencoba lagi saat hub
+ *   dibuka berikutnya.
  */
 function ensureLocalHub(novelPath, config, opts) {
     opts = opts || {};
-    const htmlPath = path.join(novelPath, 'hub.html');
-    const indexPath = path.join(novelPath, 'index.html');
-    if (fs.existsSync(htmlPath) || fs.existsSync(indexPath)) return false;
+    const scope = opts.scope;
+    if (!scope || typeof scope.hold !== 'function') {
+        throw new TypeError('ensureLocalHub: scope penulis novel dari perakitan wajib dioper lewat { scope }.');
+    }
+    if (_hasLocalHub(novelPath)) return { materialized: false };
 
-    const scenes = compileLegacyConfigToScenes(config || {});
-    scaffoldCodeFirstHub(novelPath, scenes, { title: opts.title, overwrite: false });
-    console.log('[HubScaffolder] Materialisasi hub.html (scaffold) untuk novel generated lama di: ' + novelPath);
-    return true;
+    const prefix = 'Hub lokal novel lama tidak dibuat';
+    const held = scope.hold(prefix, localHubWriteScope(novelPath));
+    if (held.refusal) return { materialized: false, refusal: held.refusal };
+    try {
+        if (_hasLocalHub(novelPath)) return { materialized: false };
+        // mkdir rekursif partial akan membuat ulang folder novel yang sudah dihapus atau
+        // dipindah. Novel yang tidak ada bukan novel lama yang perlu dibuatkan hub.
+        if (!_isDirectory(novelPath)) {
+            const message = prefix + ' karena folder novelnya tidak ditemukan.';
+            return { materialized: false, refusal: { success: false, code: 'NOVEL_TIDAK_DITEMUKAN', message,
+                issues: [{ severity: 'error', code: 'NOVEL_TIDAK_DITEMUKAN', message }] } };
+        }
+        const scenes = compileLegacyConfigToScenes(config || {});
+        scaffoldCodeFirstHub(novelPath, scenes, { title: opts.title, overwrite: false });
+        console.log('[HubScaffolder] Materialisasi hub.html (scaffold) untuk novel generated lama di: ' + novelPath);
+        return { materialized: true };
+    } finally {
+        held.lease.release();
+    }
 }
 
 // =============================================
@@ -1087,6 +1132,7 @@ module.exports = {
     defaultStarterScenes,
     scaffoldCodeFirstHub,
     compileLegacyConfigToScenes,
+    localHubWriteScope,
     ensureLocalHub,
     applyFolderTemplate
 };

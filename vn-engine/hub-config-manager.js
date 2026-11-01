@@ -11,6 +11,20 @@ const hubScaffolder = require('./hub-scaffolder');
 const hubTemplates = require('./hub-templates');
 const { validatePathComponent, resolvePathWithinRoot } = require('./path-utils');
 const { atomicWriteFileSync } = require('./atomic-writer');
+const progressGate = require('./progress-gate');
+const { createNovelWriteScope } = require('./novel-write-scope');
+
+// Jawaban untuk penulis progres yang ditahan gerbang preview.
+//
+// Bentuknya sengaja `success: true`, bukan error. Yang memanggil handler ini
+// naskah dan hub milik kreator, dan mereka tidak sedang gagal: mereka berjalan
+// persis seperti seharusnya, cuma di ruang yang tidak boleh meninggalkan bekas.
+// Menjawab error akan memunculkan pesan gagal di preview untuk sesuatu yang akan
+// bekerja normal di gameplay, dan kreator akan menghabiskan sore mencari bug yang
+// tidak ada. `skipped` ada supaya pemanggil yang memang peduli tetap bisa tahu.
+function _skippedByPreview(extra) {
+    return Object.assign({ success: true, skipped: 'preview' }, extra || {});
+}
 
 function writeTextAtomic(filePath, content) {
     atomicWriteFileSync(filePath, content, { encoding: 'utf8' });
@@ -90,9 +104,21 @@ function ensureCustomHubFiles(novelPath) {
  * @param {object} deps.ipcMain - Electron ipcMain
  * @param {string} deps.visualNovelsDirectory - Path ke visual_novels
  * @param {function} deps.getMainWindow - Getter mainWindow
+ * @param {object} deps.chapterCoordinator - Koordinator perakitan engine (wajib)
+ * @param {object} [deps.dialog] - dialog Electron; test menyuntik tiruannya
  */
 function registerHandlers(deps) {
-    const { ipcMain, visualNovelsDirectory, getMainWindow } = deps;
+    const { ipcMain, visualNovelsDirectory, getMainWindow, chapterCoordinator } = deps;
+
+    // Writer authoring Hub (config, partial, hub.html/css/js, template dan Undo-nya,
+    // salin aset; VN-07 C3C) ikut koordinator yang SAMA dengan writer novel lain. Tanpa
+    // koordinator perakitan gagal di sini sebelum satu handler pun terpasang, termasuk
+    // handler state pemain di bawah yang sendiri tidak mengambil lock.
+    const hubScope = createNovelWriteScope({
+        coordinator: chapterCoordinator,
+        visualNovelsRoot: visualNovelsDirectory,
+        owner: 'hub-config-manager.registerHandlers'
+    });
 
     // Pustaka template Hub berbasis folder. Diletakkan bersebelahan dengan
     // visual_novels: aset/game/hub-templates/<id>/. Bisa di-override lewat deps.
@@ -130,6 +156,18 @@ function registerHandlers(deps) {
         return resolvePathWithinRoot(rootPath, ...components);
     }
 
+    // Writer authoring Hub menyentuh set berkas yang sama: hub-config.json dan
+    // hub.html/css/js di akar novel, plus partial di hub/scenes. Folder partial disebut
+    // sendiri karena junction ke novel lain tidak tercakup lock novel ini.
+    function _hubWriteScope(novelPath) {
+        return {
+            novels: [novelPath],
+            chapters: [hubScaffolder.partialsDir(novelPath)],
+            files: ['hub-config.json', 'hub.html', 'hub.css', 'hub.js']
+                .map(name => resolvePathWithinRoot(novelPath, name))
+        };
+    }
+
     // ---- Ambil hub config ----
     // ============================================================
     // STORY → HUB BRIDGE: flag persisten per-novel (hub-flags.json)
@@ -148,15 +186,40 @@ function registerHandlers(deps) {
             return { flags: (d && typeof d.flags === 'object' && d.flags) || {} };
         } catch (e) { return { flags: {} }; }
     }
+    // Pembacaan yang sadar overlay. Nisan (dijawab null) berhenti di sini: turun ke
+    // disk akan menghidupkan lagi nilai yang baru saja dihapus preview.
+    //
+    // `readOrCapture`, bukan `readDoc`: sentuhan pertamalah yang membekukan
+    // dokumen. Dengan readDoc, preview yang cuma MEMBACA flag akan mengikuti apa
+    // pun yang ditulis gameplay di window sebelah, jadi dua pembacaan dalam satu
+    // sesi preview bisa menjawab dua hal berbeda tanpa preview menyentuh apa pun.
+    function _readHubFlagsFor(overlay, novelTitle) {
+        if (!overlay) return _readHubFlags(novelTitle);
+        const doc = overlay.readOrCapture(novelTitle, 'hub-flags', () => _readHubFlags(novelTitle));
+        return { flags: (doc && doc.flags) || {} };
+    }
+
     function _writeHubFlags(novelTitle, data) {
         const p = _hubFlagsPath(novelTitle);
         writeJsonAtomic(p, { flags: data.flags || {}, updatedAt: new Date().toISOString() });
         return true;
     }
 
-    ipcMain.handle('vn-hub:set-story-flag', async (event, { novelTitle, key, value }) => {
+    // Fungsi bernama, bukan cuma handler: player terisolasi (VN-06 C2) memanggilnya
+    // dengan judul dari pendaftaran main dan pengirim dokumen terikat, jadi gerbang
+    // preview di bawah menilai pengirim yang sama.
+    async function setStoryFlag(event, { novelTitle, key, value }) {
         try {
             if (!novelTitle || !key) return { success: false, message: 'novelTitle & key wajib.' };
+            const overlay = progressGate.overlayFromSender(event);
+            if (!progressGate.allowWriteFrom(event, 'hub-flags.json')) {
+                // Ditahan dari disk, TAPI tetap dicatat di overlay preview supaya
+                // pembacaan berikutnya di sesi yang sama melihat nilai barunya.
+                const shadow = _readHubFlagsFor(overlay, novelTitle);
+                shadow.flags[String(key)] = value;
+                if (overlay) overlay.writeDoc(novelTitle, 'hub-flags', shadow);
+                return _skippedByPreview({ flags: shadow.flags });
+            }
             const data = _readHubFlags(novelTitle);
             data.flags[String(key)] = value;
             if (!_writeHubFlags(novelTitle, data)) return { success: false, message: 'Path tidak valid.' };
@@ -165,11 +228,12 @@ function registerHandlers(deps) {
             console.error(`[HubConfigManager] set-story-flag gagal untuk '${novelTitle}':`, error);
             return { success: false, message: error.message };
         }
-    });
+    }
+    ipcMain.handle('vn-hub:set-story-flag', setStoryFlag);
 
     ipcMain.handle('vn-hub:get-story-flags', async (event, novelTitle) => {
         try {
-            return { success: true, flags: _readHubFlags(novelTitle).flags };
+            return { success: true, flags: _readHubFlagsFor(progressGate.overlayFromSender(event), novelTitle).flags };
         } catch (error) {
             return { success: false, flags: {}, message: error.message };
         }
@@ -177,6 +241,11 @@ function registerHandlers(deps) {
 
     ipcMain.handle('vn-hub:clear-story-flags', async (event, novelTitle) => {
         try {
+            const overlayClear = progressGate.overlayFromSender(event);
+            if (!progressGate.allowWriteFrom(event, 'hub-flags.json (clear)')) {
+                if (overlayClear) overlayClear.writeDoc(novelTitle, 'hub-flags', { flags: {} });
+                return _skippedByPreview();
+            }
             if (!_writeHubFlags(novelTitle, { flags: {} })) return { success: false, message: 'Path tidak valid.' };
             return { success: true };
         } catch (error) {
@@ -204,6 +273,12 @@ function registerHandlers(deps) {
             return { files: (d && typeof d.files === 'object' && d.files) || {} };
         } catch (e) { return { files: {} }; }
     }
+    function _readVfsFor(overlay, novelTitle) {
+        if (!overlay) return _readVfs(novelTitle);
+        const doc = overlay.readOrCapture(novelTitle, 'vfs', () => _readVfs(novelTitle));
+        return { files: (doc && doc.files) || {} };
+    }
+
     function _writeVfs(novelTitle, data) {
         const p = _vfsPath(novelTitle);
         writeJsonAtomic(p, { files: data.files || {}, updatedAt: new Date().toISOString() });
@@ -213,6 +288,13 @@ function registerHandlers(deps) {
     ipcMain.handle('vn-novel:vfs-set', async (event, { novelTitle, key, value }) => {
         try {
             if (!novelTitle || !key) return { success: false, message: 'novelTitle & key wajib.' };
+            const overlaySet = progressGate.overlayFromSender(event);
+            if (!progressGate.allowWriteFrom(event, 'vfs.json')) {
+                const shadow = _readVfsFor(overlaySet, novelTitle);
+                shadow.files[String(key)] = value;
+                if (overlaySet) overlaySet.writeDoc(novelTitle, 'vfs', shadow);
+                return _skippedByPreview();
+            }
             const data = _readVfs(novelTitle);
             data.files[String(key)] = value;
             if (!_writeVfs(novelTitle, data)) return { success: false, message: 'Path tidak valid.' };
@@ -223,6 +305,14 @@ function registerHandlers(deps) {
     ipcMain.handle('vn-novel:vfs-remove', async (event, { novelTitle, key }) => {
         try {
             if (!novelTitle || !key) return { success: false, message: 'novelTitle & key wajib.' };
+            const overlayRemove = progressGate.overlayFromSender(event);
+            if (!progressGate.allowWriteFrom(event, 'vfs.json (remove)')) {
+                const shadow = _readVfsFor(overlayRemove, novelTitle);
+                const existedInShadow = Object.prototype.hasOwnProperty.call(shadow.files, String(key));
+                delete shadow.files[String(key)];
+                if (overlayRemove) overlayRemove.writeDoc(novelTitle, 'vfs', shadow);
+                return _skippedByPreview({ existed: existedInShadow });
+            }
             const data = _readVfs(novelTitle);
             const existed = Object.prototype.hasOwnProperty.call(data.files, String(key));
             delete data.files[String(key)];
@@ -233,6 +323,8 @@ function registerHandlers(deps) {
 
     ipcMain.handle('vn-novel:vfs-list', async (event, novelTitle) => {
         try {
+            const overlayList = progressGate.overlayFromSender(event);
+            if (overlayList) return { success: true, files: _readVfsFor(overlayList, novelTitle).files };
             return { success: true, files: _readVfs(novelTitle).files };
         } catch (error) { return { success: false, files: {}, message: error.message }; }
     });
@@ -247,16 +339,29 @@ function registerHandlers(deps) {
         return _resolveNovelFile(novelTitle, 'story-vars.json');
     }
 
+    function _readStoryVars(novelTitle) {
+        const p = _storyVarsPath(novelTitle);
+        if (!p || !fs.existsSync(p)) return { vars: {}, chapter: null, updatedAt: null };
+        const d = JSON.parse(fs.readFileSync(p, 'utf-8'));
+        return {
+            vars: (d && typeof d.vars === 'object' && d.vars) || {},
+            chapter: (d && d.chapter) || null,
+            updatedAt: (d && d.updatedAt) || null
+        };
+    }
+
     ipcMain.handle('vn-hub:get-story-vars', async (event, novelTitle) => {
         try {
-            const p = _storyVarsPath(novelTitle);
-            if (!p || !fs.existsSync(p)) return { success: true, vars: {}, chapter: null, updatedAt: null };
-            const d = JSON.parse(fs.readFileSync(p, 'utf-8'));
+            const overlayVars = progressGate.overlayFromSender(event);
+            if (!overlayVars) return Object.assign({ success: true }, _readStoryVars(novelTitle));
+            // Nisan dijawab kosong, bukan diteruskan ke disk: yang dihapus preview
+            // harus tetap terlihat hilang di dalam preview itu.
+            const doc = overlayVars.readOrCapture(novelTitle, 'story-vars', () => _readStoryVars(novelTitle));
             return {
                 success: true,
-                vars: (d && typeof d.vars === 'object' && d.vars) || {},
-                chapter: (d && d.chapter) || null,
-                updatedAt: (d && d.updatedAt) || null
+                vars: (doc && doc.vars) || {},
+                chapter: (doc && doc.chapter) || null,
+                updatedAt: (doc && doc.updatedAt) || null
             };
         } catch (error) {
             return { success: false, vars: {}, chapter: null, message: error.message };
@@ -265,6 +370,13 @@ function registerHandlers(deps) {
 
     ipcMain.handle('vn-hub:clear-story-vars', async (event, novelTitle) => {
         try {
+            // Menghapus juga mengubah progres. Justru bentuk ini yang paling mahal
+            // kalau lolos: yang hilang bukan satu tulisan, tapi seluruh isinya.
+            const overlayClearVars = progressGate.overlayFromSender(event);
+            if (!progressGate.allowWriteFrom(event, 'story-vars.json (clear)')) {
+                if (overlayClearVars) overlayClearVars.removeDoc(novelTitle, 'story-vars');
+                return _skippedByPreview();
+            }
             const p = _storyVarsPath(novelTitle);
             if (!p) return { success: false, message: 'Path tidak valid.' };
             if (fs.existsSync(p)) fs.unlinkSync(p);
@@ -279,6 +391,19 @@ function registerHandlers(deps) {
     // ikut menulis snapshot story-vars.json agar hub tetap sadar-route.
     ipcMain.handle('vn-player:persist-story-vars', async (event, { novelTitle, chapter, vars }) => {
         try {
+            // Custom player punya jalur tulis sendiri, jadi ia butuh gerbangnya
+            // sendiri: penjaga di core.persistStoryVars tidak melewati sini.
+            const overlayPersist = progressGate.overlayFromSender(event);
+            if (!progressGate.allowWriteFrom(event, 'story-vars.json (custom player)')) {
+                if (overlayPersist) {
+                    overlayPersist.writeDoc(novelTitle, 'story-vars', {
+                        vars: (vars && typeof vars === 'object') ? vars : {},
+                        chapter: chapter || null,
+                        reason: 'custom-player (preview)'
+                    });
+                }
+                return _skippedByPreview();
+            }
             const p = _storyVarsPath(novelTitle);
             if (!p) return { success: false, message: 'Path tidak valid.' };
             writeJsonAtomic(p, {
@@ -293,7 +418,7 @@ function registerHandlers(deps) {
         }
     });
 
-    ipcMain.handle('get-hub-config', async (event, novelTitle) => {
+    function getHubConfig(novelTitle) {
         try {
             const configPath = _resolveNovelFile(novelTitle, 'hub-config.json');
 
@@ -310,15 +435,21 @@ function registerHandlers(deps) {
             console.error(`[HubConfigManager] Gagal membaca hub-config.json untuk '${novelTitle}':`, error);
             return { success: false, message: error.message };
         }
-    });
+    }
+    ipcMain.handle('get-hub-config', async (event, novelTitle) => getHubConfig(novelTitle));
 
     // ---- Simpan hub config ----
     ipcMain.handle('save-hub-config', async (event, { novelTitle, config }) => {
+        let lease = null;
         try {
             const novelPath = _resolveNovelPath(novelTitle);
             const configPath = resolvePathWithinRoot(novelPath, 'hub-config.json');
 
             _validateConfigSceneIds(config);
+            // Config, partial, dan hub.html komposit di bawah lease yang sama.
+            const held = hubScope.hold('Konfigurasi hub tidak disimpan', _hubWriteScope(novelPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             writeJsonAtomic(configPath, config);
             console.log(`[HubConfigManager] hub-config.json untuk '${novelTitle}' diperbarui.`);
 
@@ -370,59 +501,99 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error(`[HubConfigManager] Gagal menyimpan hub-config.json untuk '${novelTitle}':`, error);
             return { success: false, message: `Gagal menyimpan konfigurasi: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Resolusi dan migrasi mode sumber Hub ----
+    // Bacaan murni dari disk. `migrate` = mode novel lama ini masih harus ditulis.
+    function _readHubModeStatus(novelPath) {
+        const configPath = resolvePathWithinRoot(novelPath, 'hub-config.json');
+        const localHubPath = resolvePathWithinRoot(novelPath, 'hub.html');
+        const globalHubPath = path.join(path.dirname(__dirname), 'aset', 'game', 'hub-templates', '_global', 'novel-hub.html');
+        let config = createDefaultHubConfig();
+
+        if (fs.existsSync(configPath)) {
+            const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+            config = { ...config, ...migrateHubConfig(raw).config };
+        }
+        if (config.hubModeConfirmed === true) {
+            return { configPath, config, migrate: false, needsConfirmation: false };
+        }
+
+        const hasLocalHub = fs.existsSync(localHubPath);
+        let matchesGeneratedTemplate = false;
+        if (hasLocalHub && fs.existsSync(globalHubPath)) {
+            const normalize = content => content.replace(/\r\n/g, '\n').trim();
+            matchesGeneratedTemplate = normalize(fs.readFileSync(localHubPath, 'utf-8')) ===
+                normalize(fs.readFileSync(globalHubPath, 'utf-8'));
+        }
+        return { configPath, config, migrate: !hasLocalHub || matchesGeneratedTemplate,
+            needsConfirmation: hasLocalHub && !matchesGeneratedTemplate };
+    }
+
+    // Dipanggil editor setiap kali novel dibuka. Tulisannya cuma migrasi mode novel
+    // lama, dan hanya jalur itu yang mengambil lock. Novel di luar akar ditolak; novel
+    // yang sedang dipegang atau menunggu pemulihan tetap dijawab dari disk tanpa
+    // menulis (`migrated:false`, `migrationIssue`), dicoba lagi saat dibuka berikutnya.
     ipcMain.handle('get-hub-mode-status', async (event, novelTitle) => {
+        let lease = null;
         try {
             const novelPath = _resolveNovelPath(novelTitle);
-            const configPath = resolvePathWithinRoot(novelPath, 'hub-config.json');
-            const localHubPath = resolvePathWithinRoot(novelPath, 'hub.html');
-            const globalHubPath = path.join(path.dirname(__dirname), 'aset', 'game', 'hub-templates', '_global', 'novel-hub.html');
-            let config = createDefaultHubConfig();
-
-            if (fs.existsSync(configPath)) {
-                const raw = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-                config = { ...config, ...migrateHubConfig(raw).config };
-            }
-            if (config.hubModeConfirmed === true) {
-                return { success: true, needsConfirmation: false, config };
-            }
-
-            const hasLocalHub = fs.existsSync(localHubPath);
-            let matchesGeneratedTemplate = false;
-            if (hasLocalHub && fs.existsSync(globalHubPath)) {
-                const normalize = content => content.replace(/\r\n/g, '\n').trim();
-                matchesGeneratedTemplate = normalize(fs.readFileSync(localHubPath, 'utf-8')) ===
-                    normalize(fs.readFileSync(globalHubPath, 'utf-8'));
+            let status = _readHubModeStatus(novelPath);
+            if (status.migrate) {
+                const prefix = 'Mode Hub novel lama belum disimpan';
+                const found = hubScope.locate(prefix, _hubWriteScope(novelPath));
+                if (found.refusal) return found.refusal;
+                const entered = hubScope.enter(prefix, found.located);
+                if (entered.refusal) {
+                    console.warn('[HubConfigManager] ' + entered.refusal.message);
+                    return {
+                        success: true, needsConfirmation: false, migrated: false, config: status.config,
+                        migrationIssue: { code: entered.refusal.code, message: entered.refusal.message }
+                    };
+                }
+                lease = entered.lease;
+                // Keadaan yang dibaca sebelum lock bisa sudah basi.
+                status = _readHubModeStatus(novelPath);
             }
 
-            if (!hasLocalHub || matchesGeneratedTemplate) {
+            if (status.migrate) {
+                const config = status.config;
                 config.hubType = 'default';
                 config.hubModeConfirmed = true;
-                writeJsonAtomic(configPath, config);
+                writeJsonAtomic(status.configPath, config);
                 return { success: true, needsConfirmation: false, migrated: true, config };
             }
-
+            if (!status.needsConfirmation) {
+                return { success: true, needsConfirmation: false, config: status.config };
+            }
             return {
                 success: true,
                 needsConfirmation: true,
-                config,
+                config: status.config,
                 message: 'Novel ini memiliki hub.html lama yang dapat berisi desain kustom.'
             };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     ipcMain.handle('confirm-hub-mode', async (event, { novelTitle, hubType, draftConfig }) => {
+        let lease = null;
         try {
             if (!['default', 'custom'].includes(hubType)) {
                 return { success: false, message: 'Mode Hub tidak valid.' };
             }
             const novelPath = _resolveNovelPath(novelTitle);
             const configPath = resolvePathWithinRoot(novelPath, 'hub-config.json');
+            // ensureCustomHubFiles menulis hub.html/hub.css di lease yang sama.
+            const held = hubScope.hold('Mode Hub tidak disimpan', _hubWriteScope(novelPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             let config = createDefaultHubConfig();
             if (fs.existsSync(configPath)) {
                 config = { ...config, ...migrateHubConfig(JSON.parse(fs.readFileSync(configPath, 'utf-8'))).config };
@@ -438,6 +609,8 @@ function registerHandlers(deps) {
             return { success: true, config, starterCreated };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -519,6 +692,7 @@ function registerHandlers(deps) {
 
     // ---- Simpan file hub kustom (hub.html / hub.css) ----
     ipcMain.handle('save-hub-custom-file', async (event, { novelTitle, filename, content }) => {
+        let lease = null;
         try {
             const allowedFiles = ['hub.html', 'hub.css', 'hub.js'];
             if (!allowedFiles.includes(filename)) {
@@ -527,6 +701,10 @@ function registerHandlers(deps) {
 
             const novelPath = _resolveNovelPath(novelTitle);
             const filePath = resolvePathWithinRoot(novelPath, filename);
+            // Berkas dan pemecahan ke partial-nya di bawah lease yang sama.
+            const held = hubScope.hold('Berkas hub tidak disimpan', _hubWriteScope(novelPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             writeTextAtomic(filePath, content);
 
             // Code-first partials (B): bila hub.html monolith disimpan dari editor pada
@@ -546,6 +724,8 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error(`[HubConfigManager] Gagal menyimpan ${filename}:`, error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -562,9 +742,21 @@ function registerHandlers(deps) {
     }
 
     // ---- Code-first (B): pastikan partial per-scene ada (migrasi monolith bila perlu) ----
+    // Dipanggil editor saat novel code-first dibuka, dan selalu menulis ulang
+    // hub-config.json (default + migrasi) serta hub.html komposit. Hub non-code-first
+    // dijawab tanpa lock. Penolakan lock dikembalikan apa adanya: editor tetap memakai
+    // config dari get-hub-config dan mencoba lagi saat novel dibuka berikutnya.
     ipcMain.handle('hub:ensure-partials', async (event, { novelTitle }) => {
+        let lease = null;
         try {
             const novelPath = _resolveNovelPath(novelTitle);
+            const first = _loadHubConfig(novelPath);
+            if (first.config[hubScaffolder.CODE_SCENES_FLAG] !== true) {
+                return { success: true, config: first.config, migrated: false };
+            }
+            const held = hubScope.hold('Partial hub tidak disiapkan', _hubWriteScope(novelPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             const { config, configPath } = _loadHubConfig(novelPath);
             if (config[hubScaffolder.CODE_SCENES_FLAG] !== true) {
                 return { success: true, config, migrated: false };
@@ -576,13 +768,19 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[HubConfigManager] hub:ensure-partials gagal:', error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Code-first (A3a/B): tambah Hub Scene = tulis partial baru + komposit ----
     ipcMain.handle('hub:add-code-scene', async (event, { novelTitle, type, name }) => {
+        let lease = null;
         try {
             const novelPath = _resolveNovelPath(novelTitle);
+            const held = hubScope.hold('Scene hub tidak ditambahkan', _hubWriteScope(novelPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             const { config, configPath } = _loadHubConfig(novelPath);
 
             hubScaffolder.ensurePartials(novelPath, config.scenes, { title: novelTitle });
@@ -601,14 +799,20 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[HubConfigManager] hub:add-code-scene gagal:', error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Code-first (A3/B): hapus Hub Scene = hapus partial + komposit ----
     ipcMain.handle('hub:remove-code-scene', async (event, { novelTitle, sceneId }) => {
+        let lease = null;
         try {
             const novelPath = _resolveNovelPath(novelTitle);
             const safeSceneId = _validateSceneId(sceneId);
+            const held = hubScope.hold('Scene hub tidak dihapus', _hubWriteScope(novelPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             const { config, configPath } = _loadHubConfig(novelPath);
 
             hubScaffolder.ensurePartials(novelPath, config.scenes, { title: novelTitle });
@@ -625,6 +829,8 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[HubConfigManager] hub:remove-code-scene gagal:', error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -658,6 +864,7 @@ function registerHandlers(deps) {
     // yang benar-benar bervariasi. hub.css/hub.js DITIMPA; snapshot mencakup keduanya
     // sehingga Undo memulihkan tema lama sepenuhnya.
     ipcMain.handle('hub:apply-code-template-folder', async (event, { novelTitle, templateId, title }) => {
+        let lease = null;
         try {
             const tpl = hubTemplates.load(hubTemplatesDirectory, templateId);
             if (!tpl) return { success: false, message: 'Template "' + templateId + '" tidak ditemukan di folder hub-templates.' };
@@ -665,6 +872,11 @@ function registerHandlers(deps) {
                 return { success: false, message: 'Template "' + templateId + '" tidak memiliki scene.' };
             }
             const novelPath = _resolveNovelPath(novelTitle);
+            // Snapshot Undo diambil di bawah lease yang sama dengan penggantian folder
+            // partial, supaya isinya keadaan yang benar-benar ditimpa.
+            const held = hubScope.hold('Template hub tidak diterapkan', _hubWriteScope(novelPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             const { config, configPath } = _loadHubConfig(novelPath);
 
             // Materialisasi state sekarang ke partial agar snapshot Undo lengkap.
@@ -688,11 +900,14 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[HubConfigManager] hub:apply-code-template-folder gagal:', error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Code-first (B): pulihkan state dari snapshot (Undo seragam add/remove/template) ----
     ipcMain.handle('hub:restore-code-state', async (event, { novelTitle, snapshot }) => {
+        let lease = null;
         try {
             const novelPath = _resolveNovelPath(novelTitle);
             const snapshotPartials = snapshot && snapshot.partials && typeof snapshot.partials === 'object'
@@ -700,6 +915,10 @@ function registerHandlers(deps) {
                 : [];
             snapshotPartials.forEach(_validateSceneId);
             if (snapshot && snapshot.config) _validateConfigSceneIds(snapshot.config);
+            // restoreSnapshot menghapus folder partial lalu menulis ulang semuanya.
+            const held = hubScope.hold('Perubahan hub tidak dibatalkan', _hubWriteScope(novelPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             hubScaffolder.restoreSnapshot(novelPath, snapshot, { title: novelTitle });
             if (snapshot && snapshot.config) {
                 writeJsonAtomic(resolvePathWithinRoot(novelPath, 'hub-config.json'), snapshot.config);
@@ -708,6 +927,8 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[HubConfigManager] hub:restore-code-state gagal:', error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -737,9 +958,13 @@ function registerHandlers(deps) {
     //   - `data-scene-type` → read-only dari kode, ubah lewat aksi Konversi Scene.
     // Penolakan lebih baik daripada diam-diam memilih salah satu sisi.
     ipcMain.handle('hub:save-scene-partial', async (event, { novelTitle, sceneId, content }) => {
+        let lease = null;
         try {
             const novelPath = _resolveNovelPath(novelTitle);
             const safeSceneId = _validateSceneId(sceneId);
+            const held = hubScope.hold('Partial scene tidak disimpan', _hubWriteScope(novelPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             const { config } = _loadHubConfig(novelPath);
             const sceneCfg = (Array.isArray(config.scenes) ? config.scenes : [])
                 .filter((s) => s && s.id === safeSceneId)[0] || null;
@@ -806,18 +1031,33 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[HubConfigManager] hub:save-scene-partial gagal:', error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Dialog pilih + salin aset ke folder novel (untuk boot, bgm, bg, dll.) ----
+    // Pola open-file-dialog C3B: lock TIDAK dipegang selama dialog. Owner fisik folder
+    // novel dan folder tujuan dipotret sebelum dialog lalu dicocokkan sesudahnya, jadi
+    // jawaban yang lahir untuk folder lama tidak mendarat di folder pengganti.
     ipcMain.handle('hub:pick-asset', async (event, { novelTitle, filters, subdir, prefix }) => {
+        let lease = null;
         try {
             const safePrefix = validatePathComponent(prefix || 'asset', 'Prefix aset');
             const novelPath = _resolveNovelPath(novelTitle);
             const destDir = subdir
                 ? _resolveRelativeDirectory(novelPath, subdir)
                 : novelPath;
-            const { dialog } = require('electron');
+            const lockPrefix = 'Aset hub tidak disalin';
+            const pickScope = (destFile) => ({ novels: [novelPath], chapters: [destDir], files: destFile ? [destFile] : [] });
+            const before = hubScope.locate(lockPrefix, pickScope());
+            if (before.refusal) return before.refusal;
+            // mkdir rekursif di bawah akan membuat ulang folder novel yang sudah tidak ada.
+            if (!before.located.entries[0].owner.present) {
+                return { success: false, message: lockPrefix + ' karena folder novel tidak ditemukan.' };
+            }
+
+            const dialog = deps.dialog || require('electron').dialog;
             const { canceled, filePaths } = await dialog.showOpenDialog({
                 properties: ['openFile'],
                 filters: filters || []
@@ -827,9 +1067,14 @@ function registerHandlers(deps) {
             const sourcePath = filePaths[0];
             const ext = path.extname(sourcePath);
             const newFilename = validatePathComponent(safePrefix + '_' + Date.now() + ext, 'Nama aset');
+            const destPath = resolvePathWithinRoot(destDir, newFilename);
+
+            const entered = hubScope.afterDialog(lockPrefix, before.located, pickScope(destPath));
+            if (entered.refusal) return entered.refusal;
+            lease = entered.lease;
 
             fs.mkdirSync(destDir, { recursive: true });
-            fs.copyFileSync(sourcePath, resolvePathWithinRoot(destDir, newFilename));
+            fs.copyFileSync(sourcePath, destPath);
 
             const relativePath = subdir ? subdir + '/' + newFilename : newFilename;
             console.log(`[HubConfigManager] Aset hub disalin: ${relativePath} untuk '${novelTitle}'`);
@@ -837,6 +1082,8 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[HubConfigManager] Gagal menyalin aset hub:', error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -871,6 +1118,8 @@ function registerHandlers(deps) {
             playerProfile: { ...PLAYER_PROFILE_DEFAULTS }
         };
     });
+
+    return Object.freeze({ setStoryFlag, getHubConfig });
 }
 
 /**

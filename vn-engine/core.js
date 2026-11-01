@@ -7,9 +7,25 @@ const path = require('path');
 const fs = require('fs');
 const { normalizeScript } = require('./schema-validator');
 const { resolvePlayerSource } = require('./player-source-resolver');
+// Pembaca naskah chapter bersama: mengomposisikan overlay terjemahan (VN-05 C2)
+// di atas sumber. Dipakai gameplay di sini, restore save, dan preview dari disk,
+// supaya ketiganya melihat naskah yang sama untuk bahasa yang sama.
+const { readChapterScript, summarizeReaderDiagnostics } = require('./chapter-script-reader');
 // Aturan "apa yang diwarisi sebuah entri" — SATU rumah, dipakai bersama preview
 // editor (`preview-payload.js`). Lihat header story-carry.js untuk sebabnya.
 const storyCarry = require('./story-carry');
+// Aturan pencarian simbol dan penyelesaian target hidup di sini supaya lint dan
+// graph editor memakai aturan yang sama persis dengan runtime. Eksekusi perintah
+// '##...##' TIDAK ikut pindah: hasilnya bergantung pada posisi saat itu.
+const storyNavigation = require('./story-navigation');
+// Urutan undian milik sesi cerita. Lihat header rng-sesi.js untuk sebabnya.
+const rngSesi = require('./rng-sesi');
+// Penjaga tulisan progres pemain. Modulnya sengaja tidak tahu preview-manager
+// ada, jadi me-require-nya dari sini tidak membentuk lingkaran.
+const progressGate = require('./progress-gate');
+const { isSamePath } = require('./path-utils');
+const { createExtensionStateSnapshot } = require('./extension-state-snapshot');
+const legacyTrust = require('./legacy-player-trust');
 
 // ---------- State Engine ----------
 let currentVNScript = [];
@@ -23,6 +39,20 @@ let currentVNState = {
 let vnDialogueHistory = [];
 let currentStoryTitle = '';
 let currentChapter = '';
+// Penanda sesi untuk potret state extension (VN-06 B). Objek baru di tiap pintu yang
+// memulai atau mengganti sesi (mulai chapter, ulang chapter, setState dengan state
+// baru: muat save, preview mengambil alih atau dipulihkan), TIDAK diganti rollback.
+// currentVNState sendiri bukan penanda yang bisa dipakai: rollback memasang salinan,
+// padahal itu masih sesi yang sama, dan save yang potretnya diulang sesudah rollback
+// dilepas harus tetap sah.
+let _sessionMarker = {};
+
+// Konteks identitas milik naskah yang sedang dimuat (VN-05 D2): metadata novel dan
+// chapter serta bahasa, dibaca BERSAMA naskahnya lewat readChapterSession(). Save
+// builder dan catatan sudah-dibaca memakainya; keduanya tidak boleh membaca ulang
+// metadata dari disk karena itu bisa milik revisi lain. null = sesi tanpa konteks
+// (dipasang dari luar); naskah yang diganti tanpa konteks ikut mengosongkannya.
+let currentVNIdentity = null;
 
 // ---------- Authority boundary choice (R-02) ----------
 // Renderer hanya mengetahui urutan opsi yang sedang DITAMPILKAN. Seluruh data
@@ -69,7 +99,7 @@ function _deepCopy(obj) {
  * atau riwayat terpotong batas choice/custom) — pemanggil boleh mengabaikan.
  */
 function requestPrevLine() {
-    const _mainWindow = _targetWindowOverride || _getMainWindow();
+    const _mainWindow = _outputWindow();
     if (!_mainWindow || _mainWindow.isDestroyed()) return false;
     if (vnRollbackHistory.length < 2) return false;
 
@@ -110,11 +140,35 @@ function requestPrevLine() {
         delete replay.bgmResumeSrc; delete replay.bgmResumeVolume; delete replay.bgmResumePan;
     }
     replay.canRollback = vnRollbackHistory.length >= 2;
+    // Snapshot menyimpan nilai `seen` dari saat baris itu PERTAMA tampil (biasanya
+    // false). Sesudah pemain mundur ke sini, baris itu sudah dilewatinya sekali.
+    // Tanpa koreksi ini skip "hanya teks terbaca" berhenti tepat di baris yang
+    // barusan dibacanya.
+    replay.seen = true;
     if (replay.type === 'choice') prepareChoiceIntentPayload(replay);
 
     console.log(`[VN Engine] Rollback ke index ${prev.index} (sisa riwayat: ${vnRollbackHistory.length}).`);
-    _mainWindow.webContents.send('vn-engine:update-display', replay);
+    _mainWindow.webContents.send('vn-engine:update-display', _stampSessionToken(replay));
     return true;
+}
+
+/**
+ * Titipkan identitas sesi PADA SAAT payload dikirim.
+ *
+ * Renderer menyimpannya lalu mengembalikannya bersama kelanjutan yang lahir dari
+ * payload ini (klik, auto, skip, kelanjutan command, titik tengah transisi).
+ * Dengan begitu pemilik pekerjaan ditentukan saat pekerjaan DIBUAT, bukan saat ia
+ * selesai: yang selesai belakangan membawa nomor sesi yang sudah bubar dan ditolak
+ * di gerbang, alih-alih menggerakkan sesi yang kebetulan sedang berjalan.
+ *
+ * Dipasang di detik terakhir, sesudah snapshot rollback dibuat. Snapshot yang ikut
+ * membawa token akan memutar ulang token sesi lama saat pemain mundur, dan itu
+ * persis nilai basi yang sedang dijaga.
+ */
+function _stampSessionToken(payload) {
+    const token = progressGate.captureSessionToken();
+    if (token) payload.sessionToken = token;
+    return payload;
 }
 
 // Getter function ke mainWindow, diinject saat init
@@ -125,9 +179,47 @@ let _visualNovelsDirectory = '';
 // Jika di-set, processAndSendVNUpdate() akan mengirim ke window ini
 let _targetWindowOverride = null;
 
+// Penerima keluaran milik SATU sesi engine (VN-06 C2). Player global terisolasi
+// tidak punya jendela yang bisa dikirimi kanal lama: keluarannya lewat sink adapter
+// capability. Sink diikat ke penanda sesi saat dipasang, jadi begitu sesi berganti
+// (chapter lain, muat save, ulang chapter, preview mengambil alih) ia berhenti
+// berlaku sendiri dan keluaran kembali ke jendela utama. Pemasangnya tidak perlu
+// ingat mencabutnya di tiap pintu yang mengganti sesi, dan dokumen sesi lama tidak
+// bisa menerima keluaran sesi baru.
+let _sessionSink = null;   // { window, marker }
+
+// Pemilik player global terisolasi (VN-06 C2), disuntik perakit. Tanpa host,
+// player global dimuat ke jendela utama seperti sebelumnya: itu perakitan lama dan
+// harness. main.js produk selalu memasangnya; host yang gagal membuka player
+// menjadi galat, bukan jalan pulang ke jendela ber-Node.
+let _globalPlayerHost = null;
+
 function init(getMainWindow, visualNovelsDirectory) {
     _getMainWindow = getMainWindow;
     _visualNovelsDirectory = visualNovelsDirectory;
+}
+
+/**
+ * Pasang sink keluaran untuk sesi yang SEDANG berjalan (atau `marker` yang
+ * disebut). `null` mencabutnya.
+ */
+function setSessionSink(win, marker) {
+    _sessionSink = win ? { window: win, marker: marker || _sessionMarker } : null;
+}
+
+/** Sesi yang sedang berjalan milik sink terpasang (player terisolasi). */
+function hasSessionSink() {
+    return !!_sessionSink && _sessionSink.marker === _sessionMarker;
+}
+
+function _outputWindow() {
+    if (_targetWindowOverride) return _targetWindowOverride;
+    if (hasSessionSink()) return _sessionSink.window;
+    return _getMainWindow();
+}
+
+function setGlobalPlayerHost(host) {
+    _globalPlayerHost = (host && typeof host.openChapter === 'function') ? host : null;
 }
 
 // ---------- Chapter Manifest opsional (chapters.json di root novel) ----------
@@ -155,6 +247,89 @@ let _pelaporProgres = null;
 /** @param {null|function({index: number, total: number}): void} fn */
 function setProgressReporter(fn) {
     _pelaporProgres = typeof fn === 'function' ? fn : null;
+}
+
+// Pelacak baris terbaca (mode skip "hanya teks terbaca"). Disuntik dari luar
+// dengan alasan yang sama seperti pelapor progres di atas: core tidak ikut
+// membawa fs/atomic-writer hanya demi fitur kenyamanan pemain.
+//
+// Kontraknya satu metode dan sengaja menggabung baca dengan tulis:
+// tandaiBaris() mencatat baris ini sebagai terbaca DAN melaporkan apakah ia
+// sudah terbaca sebelumnya. Dipisah jadi dua panggilan, pemanggil pertama yang
+// lupa memanggil yang kedua akan membuat seluruh novel selamanya "belum dibaca".
+let _pelacakBaca = null;
+
+/** @param {null|{tandaiBaris: function(string,string,string,string): boolean}} pelacak */
+function setSeenTracker(pelacak) {
+    _pelacakBaca = (pelacak && typeof pelacak.tandaiBaris === 'function') ? pelacak : null;
+}
+
+// Pasangan berbasis identitas (seen-identity.js). Tanpa ini semua chapter tetap
+// lewat pelacak lama, persis seperti sebelum D2; produk memasang keduanya.
+let _identitySeen = null;
+let _seenSessionCache = null;
+
+function setIdentitySeenTracker(tracker) {
+    _identitySeen = (tracker && typeof tracker.markEntry === 'function' &&
+        typeof tracker.classifySeenSession === 'function') ? tracker : null;
+    _seenSessionCache = null;
+}
+
+/**
+ * Keluarkan tanda sudah-dibaca yang masih menunggu debounce, lewat pelacak yang
+ * SAMA dengan yang mencatatnya. Pelacak yang dibuat baru tidak memegang tanda itu.
+ * Lemparan dari pelacak dibaca sebagai gagal, bukan sukses yang diam.
+ *
+ * @returns {Array<{file: string, ok: boolean, written: boolean, error?: string}>}
+ */
+function flushSeenTrackers() {
+    const results = [];
+    const run = (file, fn) => {
+        try {
+            const result = fn() || {};
+            results.push({ file, ok: result.ok !== false, written: result.written === true, error: result.error });
+        } catch (e) {
+            results.push({ file, ok: false, written: false, error: e.message });
+        }
+    };
+    if (_pelacakBaca && typeof _pelacakBaca.flushPending === 'function') {
+        run('seen.json', () => _pelacakBaca.flushPending());
+    }
+    if (_identitySeen && typeof _identitySeen.flush === 'function') {
+        run('seen-identity.json', () => _identitySeen.flush());
+    }
+    return results;
+}
+
+// Pembaca metadata identitas milik perakitan (identity-setup-preview.js, dengan
+// koordinator chapter yang sama dengan para penulis). Save-system memakainya juga
+// untuk merencanakan pemulihan.
+let _identityReader = null;
+
+function setIdentityReader(reader) {
+    _identityReader = (reader && typeof reader.readProgressIdentity === 'function') ? reader : null;
+}
+
+function getIdentityReader() {
+    return _identityReader;
+}
+
+// Autosave, disuntik dengan alasan yang sama seperti dua penyuntikan di atas.
+let _penyimpanOtomatis = null;
+
+/** @param {null|function(string): void} fn */
+function setAutoSaver(fn) {
+    _penyimpanOtomatis = typeof fn === 'function' ? fn : null;
+}
+
+function _autoSave(alasan) {
+    if (!_penyimpanOtomatis) return;
+    try {
+        _penyimpanOtomatis(alasan);
+    } catch (e) {
+        // Jaring pengaman yang menjatuhkan cerita bukan jaring pengaman.
+        console.error('[VN Engine] Autosave melempar (diabaikan):', e.message);
+    }
 }
 
 function _laporProgres() {
@@ -302,25 +477,41 @@ function resolveNavigationTarget(target, script = currentVNScript) {
         return { index: -1, kind: null, name: null };
     }
 
-    let phaseName = null;
-    if (target.startsWith('fase:')) phaseName = target.slice('fase:'.length);
-    else if (target.startsWith('phase:')) phaseName = target.slice('phase:'.length);
+    const hasil = storyNavigation.resolveTarget(target, script);
 
-    if (phaseName !== null) {
-        return {
-            index: script.findIndex(line => line && line.type === 'phase' && line.name === phaseName),
-            kind: 'phase',
-            name: phaseName
-        };
+    // Bentuk hasil lama dipertahankan APA ADANYA, termasuk keanehannya: target
+    // tanpa prefix yang tidak ketemu tetap dijawab `kind: 'label'`, dan perintah
+    // `##...##` yang sampai ke sini (handleJump sudah menyaring yang dikenal)
+    // dijawab seperti nama label biasa yang hilang. Ada pemanggil di luar core
+    // yang boleh mengandalkannya, dan menyatukan resolver bukan alasan mengubah
+    // kontrak yang sudah dipakai.
+    //
+    // `ambiguous` sengaja memakai kandidat PERTAMA. Itu persis yang dijalankan
+    // findIndex() sebelum ini, jadi naskah lama yang punya dua label bernama sama
+    // tidak berubah perilakunya. Diagnosisnya tetap tersedia, tapi lewat
+    // describeNavigationTarget(), bukan dengan mengubah jawaban runtime.
+    // Perintah yang dikenal pun tetap dijawab lewat lookup simbolnya. Fungsi lama
+    // sama sekali tidak mengenal konsep perintah: handleJump() yang menyaringnya
+    // lebih dulu, jadi yang sampai ke sini selalu diperlakukan sebagai nama biasa.
+    // Menjawab -1 di sini akan mematikan sebuah label yang memang dinamai seperti
+    // perintah, dan itu cabang cerita yang selama ini berjalan.
+    if (hasil.status === 'special') {
+        const simbol = hasil.symbol;
+        return { index: simbol.index, kind: simbol.kind, name: simbol.name };
     }
+    if (hasil.status === 'linear' || hasil.status === 'invalid') {
+        return { index: -1, kind: null, name: null };
+    }
+    return { index: hasil.index, kind: hasil.kind, name: hasil.name };
+}
 
-    const labelIndex = script.findIndex(line => line && line.type === 'label' && line.name === target);
-    if (labelIndex !== -1) return { index: labelIndex, kind: 'label', name: target };
-
-    const legacyPhaseIndex = script.findIndex(line => line && line.type === 'phase' && line.name === target);
-    if (legacyPhaseIndex !== -1) return { index: legacyPhaseIndex, kind: 'phase', name: target };
-
-    return { index: -1, kind: 'label', name: target };
+/**
+ * Hasil resolusi LENGKAP, untuk pemanggil yang butuh tahu bedanya "hilang",
+ * "ambigu", dan "belum bisa dipastikan". resolveNavigationTarget() tidak bisa
+ * membawanya tanpa mengubah bentuk yang sudah dipakai.
+ */
+function describeNavigationTarget(target, script = currentVNScript) {
+    return storyNavigation.resolveTarget(target, script);
 }
 
 function handleJump(target) {
@@ -505,13 +696,58 @@ function handleJump(target) {
 // Satu mutator untuk semua hasil choice: choice normal, auto-dialogue yang
 // menunda jump, chapter preview, dan popup preview label. Dengan demikian tidak
 // ada lagi cabang yang mengenali label tetapi tidak mengenali `fase:Nama`.
-function commitChoiceTarget(target) {
-    invalidateChoiceIntent();
+function _applyChoiceTarget(target) {
     if (typeof target === 'string' && target) {
         handleJump(target);
     } else {
         currentVNIndex++;
     }
+}
+
+function commitChoiceTarget(target) {
+    invalidateChoiceIntent();
+    _applyChoiceTarget(target);
+    // Titik autosave kedua, dan alasannya bukan sekadar "pilihan itu penting":
+    // riwayat rollback DIBUANG tepat di sini (batas choice). Sesudah baris ini
+    // pemain tidak punya jalan mundur apa pun kalau ia salah pilih, jadi inilah
+    // satu-satunya tempat yang benar-benar butuh titik pulih.
+    //
+    // Ditaruh di commitChoiceTarget, bukan di handler IPC, karena fungsi inilah
+    // satu-satunya mutator untuk SEMUA hasil choice: pilihan biasa, auto-dialogue
+    // yang menunda jump-nya, dan kedua jalur preview. Preview disaring di sisi
+    // penyimpan (ia menolak menulis saat preview), bukan di sini.
+    _autoSave('pilihan');
+}
+
+/**
+ * Lanjutkan pilihan ber-autoDialogue yang SUDAH dijawab sebelum sesi ini dipasang.
+ *
+ * Save di jeda autoDialogue menyimpan indeks entri choice plus pendingJump (string,
+ * termasuk "" untuk kelanjutan linear). Tanpa fungsi ini `ready` memproses ulang
+ * entri choice itu: panel opsi tampil lagi, setVariable-nya bisa jalan dua kali,
+ * dan pendingJump tertimpa jawaban kedua. Efek opsinya sudah ada di variabel yang
+ * tersimpan, jadi yang tersisa cuma lompatannya.
+ *
+ * Sengaja TANPA autosave, beda dari commitChoiceTarget(). Fungsi ini jalan saat
+ * save dimuat, dan autosave di sini berarti memuat slot langsung menulis ulang
+ * slot auto, padahal pemain belum melangkah sama sekali.
+ *
+ * pendingJump yang tidak ada berarti belum dijawab, dan pilihannya memang harus
+ * ditawarkan. Save lama dari opsi tanpa `jump` kehilangan penandanya (undefined
+ * hilang di JSON); itu tidak ditebak.
+ *
+ * @returns {boolean} true bila posisi sudah dipindah ke kelanjutan pilihan.
+ */
+function resumeAnsweredChoice() {
+    if (_currentPlayerAuthorityMode !== 'engine') return false;
+    const pending = currentVNState && currentVNState.pendingJump;
+    if (typeof pending !== 'string') return false;
+    const entry = currentVNScript[currentVNIndex];
+    if (!entry || entry.type !== 'choice' || entry.inputType === 'text') return false;
+    delete currentVNState.pendingJump;
+    invalidateChoiceIntent();
+    _applyChoiceTarget(pending);
+    return true;
 }
 
 // =============================================
@@ -736,11 +972,45 @@ function resolveChoiceIntent(intent) {
 }
 
 // =============================================
+// RNG sesi: urutan undian yang ikut rollback, save, dan preview
+// =============================================
+// Urutannya hidup DI DALAM currentVNState.rng, bukan di variabel modul sendiri.
+// Itu yang membuat rollback dan load save bekerja tanpa jalur pemulihan baru:
+// snapshot rollback dan potret save sudah menyalin currentVNState apa adanya,
+// jadi posisi undian ikut mundur dan ikut tersimpan bersama variabel yang
+// dihasilkannya. Backup preview memakai objek yang sama, sehingga undian di
+// preview tidak pernah menggeser undian gameplay.
+//
+// Kalau suatu saat urutannya dipindah ke variabel modul, tiga hal patah sekaligus
+// dan tak satu pun berbunyi: rollback mengulang jalur yang sama dengan hasil beda,
+// save memulihkan variabel tapi bukan posisinya, dan preview memakan jatah undian
+// pemain.
+
+function _rngUntukUndian(sesi) {
+    const s = sesi || currentVNState;
+    const nilai = rngSesi.periksaState(s.rng);
+    if (nilai.ok) return s.rng;
+    // Cabang ini HANYA untuk state yang lahir di luar pembuatan sesi (preview,
+    // setState dari editor). State yang sudah punya posisi tidak boleh disemai
+    // ulang di tengah cerita: itu persis bug yang modul ini datang untuk menutup.
+    if (s.rng !== undefined && s.rng !== null) {
+        // Save dengan RNG cacat sudah ditolak save-system sebelum sampai kemari,
+        // jadi kalau baris ini kena, sumbernya state yang dipasang dari luar.
+        // Cerita tidak dihentikan di tengah undian, tapi jangan sampai diam juga.
+        console.warn(`[VN Engine] State RNG sesi tidak terbaca (${nilai.alasan}); urutan baru dimulai.`);
+    }
+    s.rng = rngSesi.buatState();
+    return s.rng;
+}
+
+// =============================================
 // applySetVar — Operasi set variable canonical
 // Dipakai oleh set_var entry DAN choice.setVariable. `value` boleh literal,
 // referensi variabel, atau concat. `index` menarget elemen array.
+// `sesi` = pemilik urutan undian (baku: sesi yang sedang dimainkan). Diisi
+// eksplisit hanya oleh pemanggil yang mengoperasikan state selain currentVNState.
 // =============================================
-function applySetVar(variables, name, op, value, index) {
+function applySetVar(variables, name, op, value, index, sesi) {
     if (!name) return;
     const effectiveOp = op || '=';
 
@@ -750,7 +1020,7 @@ function applySetVar(variables, name, op, value, index) {
         if (!Number.isNaN(idx)) {
             if (!Array.isArray(variables[name])) variables[name] = [];
             const holder = { __el: variables[name][idx] };
-            applySetVar(holder, '__el', effectiveOp, value);
+            applySetVar(holder, '__el', effectiveOp, value, undefined, sesi);
             variables[name][idx] = holder.__el;
             return;
         }
@@ -782,8 +1052,28 @@ function applySetVar(variables, name, op, value, index) {
             // value = [min, max] (boleh referensi variabel) → integer uniform inklusif.
             const lo = Array.isArray(value) ? Number(resolveOperand(value[0], variables)) : 0;
             const hi = Array.isArray(value) ? Number(resolveOperand(value[1], variables)) : Number(resolved) || 0;
-            const a = Math.min(lo, hi), b = Math.max(lo, hi);
-            variables[name] = Math.floor(Math.random() * (b - a + 1)) + a;
+            if (!rngSesi.isRangeSupported(lo, hi)) {
+                // Satu kebijakan untuk SEMUA rentang di luar domain: diagnosis,
+                // isi 0, dan jangan ambil undiannya. Yang mendarat di sini bukan
+                // cuma salah ketik yang jadi NaN. Batas pecahan dan batas yang
+                // terlalu besar untuk diwakili integer ikut kemari, termasuk
+                // pasangan yang dua-duanya berhingga tapi lebarnya meledak jadi
+                // Infinity (lihat isRangeSupported di rng-sesi.js). Ketiganya
+                // berakhir sama di berkas save: JSON.stringify menulis NaN maupun
+                // Infinity sebagai null, jadi pemain mendapat variabel cerita yang
+                // isinya kosong tanpa satu pun pesan.
+                //
+                // Undiannya sengaja TIDAK diambil, supaya satu rentang salah tidak
+                // menggeser seluruh urutan sesudahnya dan membuat replay jalur lain
+                // ikut berbeda.
+                console.warn(`[VN Engine] Rentang random untuk '${name}' di luar domain integer yang didukung (${JSON.stringify(value)}). Variabel diisi 0, urutan undian tidak digeser.`);
+                variables[name] = 0;
+                break;
+            }
+            // Batas yang sama (lo === hi) tetap memakan satu langkah. Kalau tidak,
+            // naskah yang batasnya datang dari variabel akan menggeser seluruh urutan
+            // sesudahnya hanya karena kebetulan dua batasnya bertemu di angka sama.
+            variables[name] = rngSesi.ambilRentang(_rngUntukUndian(sesi), lo, hi);
             break;
         }
         default: variables[name] = resolved; break;
@@ -831,8 +1121,16 @@ const MAX_SILENT_STEPS = 500;
 
 
 function processAndSendVNUpdate() {
-    const _mainWindow = _targetWindowOverride || _getMainWindow();
+    const _mainWindow = _outputWindow();
     if (!_mainWindow || _mainWindow.isDestroyed()) return;
+
+    // Urutan undian dipastikan ADA sebelum snapshot rollback pertama dibuat, bukan
+    // nanti saat undian pertama diminta. Kalau ditunda, snapshot baris-baris sebelum
+    // undian pertama tidak membawa posisi apa pun; mundur ke salah satunya lalu maju
+    // lagi akan menyemai urutan baru dan menghasilkan angka yang berbeda untuk jalur
+    // yang sama persis. Memastikannya di sini juga membuat preview dan sesi yang
+    // dipasang dari luar dapat urutannya sendiri tanpa jalur pembuatan terpisah.
+    _rngUntukUndian(currentVNState);
 
     // Setiap tick render membuka epoch intent baru. Event choice dari payload
     // sebelumnya otomatis menjadi basi, termasuk setelah jump/transition.
@@ -950,14 +1248,23 @@ function processAndSendVNUpdate() {
             };
 
             console.log(`[VN Engine] Label dengan aset terdeteksi. Mengirim transisi '${effect}'...`);
-            _mainWindow.webContents.send('vn-engine:execute-transition', {
+            _mainWindow.webContents.send('vn-engine:execute-transition', _stampSessionToken({
                 effect: effect,
                 payload: payload
-            });
+            }));
             return;
         }
 
         currentVNIndex++;
+        // Autosave di batas fase: titik pulih yang sudah ditandai kreator sendiri,
+        // dan satu-satunya batas struktural yang pasti ada di tiap naskah.
+        //
+        // Ditulis SESUDAH fase diserap dan indeks maju, jangan dibalik. Save yang
+        // indeksnya masih menunjuk baris `phase` itu sendiri berbahaya: kalau
+        // `isInEndingPhase` kebetulan menyala, pemeriksaan di kepala loop membaca
+        // "indeks menunjuk phase" sebagai chapter usai, dan memuat save itu
+        // melompat langsung ke layar akhir tanpa satu baris pun tampil.
+        if (currentLine.type === 'phase') _autoSave('fase ' + (currentLine.name || ''));
         continue; // Iterative
     }
 
@@ -1075,6 +1382,59 @@ function processAndSendVNUpdate() {
         });
     }
 
+    // Baris terbaca dicatat SEBELUM snapshot rollback dibuat supaya payload yang
+    // tersimpan membawa nilai yang sama dengan yang dilihat renderer.
+    // Preview memakai loop yang sama, jadi tanpa gerbang ini kreator yang membuka
+    // preview ikut menandai baris-baris itu sebagai "sudah dibaca" milik pemain,
+    // dan mode skip pemain diam-diam melewati adegan yang belum pernah ia lihat.
+    //
+    // Preview TIDAK lagi dibiarkan tanpa jawaban sama sekali. Dulu `payload.seen`
+    // tidak diisi di preview, dan akibatnya skip "hanya teks terbaca" di preview
+    // berperilaku seperti mode "semua teks": kreator yang menguji pengaturannya
+    // sendiri melihat skip melewati baris yang belum pernah dibaca siapa pun.
+    // Sekarang catatannya ada, cuma tempatnya overlay sesi, bukan berkas pemain.
+    //
+    // Chapter dengan identitas sah dicatat per entryId (seen-identity.js), sisanya
+    // tetap lewat pelacak lama. Identitas yang ADA tapi tidak terbaca tidak jatuh ke
+    // pelacak lama: di situ kredit per nama folder dan sidik teks justru memberi
+    // "sudah dibaca" ke entri yang belum pernah dilihat. Tanpa kredit, skip
+    // hanya-terbaca berhenti; itu arah gagal yang benar.
+    const seenSession = (_pelacakBaca || _identitySeen) && payload.text &&
+        (currentLine.type === 'dialogue' || currentLine.type === 'choice') ? _seenSession() : null;
+    if (seenSession && seenSession.mode === 'blocked') {
+        payload.seen = false;
+    } else if (seenSession && seenSession.mode === 'identity') {
+        try {
+            if (progressGate.canWriteFromSession()) {
+                payload.seen = _identitySeen.markEntry(currentStoryTitle, seenSession.context, currentVNIndex) === true;
+            } else {
+                const seenPreview = _markEntrySeenInPreview(progressGate.overlayFromSession(),
+                    currentStoryTitle, seenSession.context, currentVNIndex);
+                if (seenPreview !== null) payload.seen = seenPreview;
+            }
+        } catch (e) {
+            console.error('[VN Engine] Catatan sudah-dibaca berbasis identitas melempar (diabaikan):', e.message);
+        }
+    } else if (seenSession && _pelacakBaca) {
+        try {
+            // Yang di-hash teks MENTAH milik entri, bukan payload.text yang sudah
+            // diinterpolasi di atas: lihat alasannya di seen-tracker.js.
+            if (progressGate.canWriteFromSession()) {
+                payload.seen = _pelacakBaca.tandaiBaris(
+                    currentStoryTitle, currentChapter, currentLine.speaker, currentLine.text) === true;
+            } else {
+                const seenPreview = _markSeenInPreview(progressGate.overlayFromSession(),
+                    currentStoryTitle, currentChapter, currentLine.speaker, currentLine.text);
+                // null = konteksnya tidak menyediakan catatan sementara. Field-nya
+                // sengaja dibiarkan kosong, bukan diisi tebakan: skip membaca
+                // ketiadaannya sebagai "engine tidak sedang mencatat apa-apa".
+                if (seenPreview !== null) payload.seen = seenPreview;
+            }
+        } catch (e) {
+            console.error('[VN Engine] Pelacak baris terbaca melempar (diabaikan):', e.message);
+        }
+    }
+
     // === Rollback bookkeeping ===
     // Entry `custom` = barrier: efek samping command tidak bisa dieksekusi ulang
     // dengan aman, jadi riwayat sebelum titik ini dibuang. Baris tampil biasa
@@ -1097,7 +1457,7 @@ function processAndSendVNUpdate() {
     console.log(`> Payload Final Dikirim:`, payload);
     console.log(`------------------------\n`);
 
-    _mainWindow.webContents.send('vn-engine:update-display', payload);
+    _mainWindow.webContents.send('vn-engine:update-display', _stampSessionToken(payload));
 
     // Dilaporkan SESUDAH baris terkirim, bukan sebelum: yang diukur adalah
     // seberapa jauh pemain sudah dibawa, bukan seberapa jauh engine sudah
@@ -1163,26 +1523,117 @@ function resolveLocalizedScriptPath(chapterPath, languageOverride) {
 // keputusan/afeksi dari chapter sebelumnya (mis. branching lintas-chapter).
 function _readHubFlagsSync(novelTitle) {
     try {
-        if (!novelTitle || !_visualNovelsDirectory) return {};
-        const novelPath = path.join(_visualNovelsDirectory, novelTitle);
-        if (!path.resolve(novelPath).startsWith(path.resolve(_visualNovelsDirectory))) return {};
-        const p = path.join(novelPath, 'hub-flags.json');
-        if (!fs.existsSync(p)) return {};
-        const d = JSON.parse(fs.readFileSync(p, 'utf-8'));
-        return (d && typeof d.flags === 'object' && d.flags) || {};
+        // Jalur baca yang dulu melangkahi gerbang. load_hub_flags mengimpor flag ke
+        // variabel cerita, jadi kondisi naskah bercabang berdasarkan isinya. Overlay
+        // yang cuma dipasang di setter membuat preview menulis ke satu tempat lalu
+        // membaca dari tempat lain, dan cabangnya jadi salah.
+        const overlay = progressGate.overlayFromSession();
+        const readFromDisk = () => ({ flags: _readProgressJson(novelTitle, 'hub-flags.json', 'flags') });
+        if (overlay) {
+            // readOrCapture: pembacaan pertama ikut membekukan dokumennya. Naskah
+            // yang membaca flag yang sama di dua tempat harus mendapat jawaban yang
+            // sama sepanjang satu sesi preview, apa pun yang ditulis gameplay di
+            // window sebelah. Null = dihapus preview, dan itu berhenti di sini.
+            const doc = overlay.readOrCapture(novelTitle, 'hub-flags', readFromDisk);
+            return (doc && doc.flags) || {};
+        }
+        return readFromDisk().flags;
     } catch (e) { console.error('[VN Engine] Gagal membaca hub-flags.json:', e); return {}; }
 }
 
 function _readStoryVarsSync(novelTitle) {
     try {
-        if (!novelTitle || !_visualNovelsDirectory) return {};
-        const novelPath = path.join(_visualNovelsDirectory, novelTitle);
-        if (!path.resolve(novelPath).startsWith(path.resolve(_visualNovelsDirectory))) return {};
-        const p = path.join(novelPath, 'story-vars.json');
-        if (!fs.existsSync(p)) return {};
-        const d = JSON.parse(fs.readFileSync(p, 'utf-8'));
-        return (d && typeof d.vars === 'object' && d.vars) || {};
+        const overlay = progressGate.overlayFromSession();
+        const readFromDisk = () => ({ vars: _readProgressJson(novelTitle, 'story-vars.json', 'vars') });
+        if (overlay) {
+            const doc = overlay.readOrCapture(novelTitle, 'story-vars', readFromDisk);
+            return (doc && doc.vars) || {};
+        }
+        return readFromDisk().vars;
     } catch (e) { console.error('[VN Engine] Gagal membaca story-vars.json:', e); return {}; }
+}
+
+/**
+ * Riwayat baca SEMENTARA milik sesi preview.
+ *
+ * Nilai awalnya potret catatan pemain saat dokumen itu pertama disentuh, sama
+ * seperti dokumen progres yang lain (lihat preview-overlay.js). Sesudah itu ia
+ * beku: baris yang dibaca preview dicatat di overlay, dan pemain yang sedang
+ * bermain di window sebelah tidak ikut memindahkannya.
+ *
+ * Jawabannya mengikuti kontrak seen-tracker apa adanya, yaitu "sudah pernah
+ * dibaca SEBELUM ini", bukan "barusan digambar". Kalau dibalik, skip hanya-terbaca
+ * akan melewati baris yang baru pertama kali muncul: persis kebalikan dari yang
+ * diminta pengaturannya.
+ *
+ * @returns {boolean|null} null bila pelacak yang terpasang tidak menyediakan
+ *   pembacaan lepas-cache; pemanggil membiarkan `payload.seen` kosong.
+ */
+function _markSeenInPreview(overlay, storyTitle, chapter, speaker, text) {
+    if (!overlay || !_pelacakBaca) return null;
+    if (typeof _pelacakBaca.readSeenRecord !== 'function' ||
+        typeof _pelacakBaca.sidikBaris !== 'function') return null;
+    if (!storyTitle || !chapter) return null;
+
+    const doc = overlay.readOrCapture(storyTitle, 'seen', () => _pelacakBaca.readSeenRecord(storyTitle));
+    const chapters = (doc && doc.chapters) || {};
+    const fingerprint = _pelacakBaca.sidikBaris(speaker, text);
+    const marked = Array.isArray(chapters[chapter]) ? chapters[chapter] : [];
+    if (marked.indexOf(fingerprint) >= 0) return true;
+
+    const updated = Object.assign({}, chapters);
+    updated[chapter] = marked.concat([fingerprint]);
+    overlay.writeDoc(storyTitle, 'seen', { chapters: updated });
+    return false;
+}
+
+/**
+ * Pelacak mana yang berlaku untuk naskah dan konteks identitas yang sedang dimuat.
+ * Dihitung sekali per pasangan itu, bukan per baris: klasifikasinya memeriksa
+ * seluruh naskah.
+ */
+function _seenSession() {
+    if (!_identitySeen) return { mode: 'legacy', reason: 'tanpa-pelacak-identitas' };
+    const cache = _seenSessionCache;
+    if (cache && cache.script === currentVNScript && cache.identity === currentVNIdentity) return cache.result;
+    let result;
+    try {
+        result = _identitySeen.classifySeenSession(currentVNIdentity, currentVNScript);
+    } catch (e) {
+        // Pelacak tidak boleh jadi alasan baris gagal tampil; tanpa kredit saja.
+        result = { mode: 'blocked', reason: 'klasifikasi-melempar: ' + e.message };
+    }
+    _seenSessionCache = { script: currentVNScript, identity: currentVNIdentity, result };
+    if (result.mode === 'blocked') {
+        console.warn(`[VN Engine] Catatan sudah-dibaca dimatikan untuk ${currentStoryTitle} / ${currentChapter} ` +
+            `(${result.reason}): baris tidak diberi kredit dan tracker lama tidak dipakai sebagai gantinya.`);
+    }
+    return result;
+}
+
+/**
+ * Pasangan _markSeenInPreview() untuk chapter beridentitas. Aturannya sama dengan
+ * gameplay (markInDocument yang sama), tempatnya overlay sesi: potret catatan
+ * pemain pada sentuhan pertama, beku sampai sesi preview berakhir. Cache pelacak
+ * pemain tidak disentuh, jadi novel yang sedang dipegangnya tidak ikut berpindah.
+ */
+function _markEntrySeenInPreview(overlay, storyTitle, context, index) {
+    if (!overlay || !_identitySeen || !storyTitle) return null;
+    const doc = overlay.readOrCapture(storyTitle, 'seen-identity', () => _identitySeen.readDocument(storyTitle));
+    const result = _identitySeen.markInDocument(doc, context, index);
+    if (result.changed || result.recordProblem) overlay.writeDoc(storyTitle, 'seen-identity', result.doc);
+    return result.recordProblem ? false : result.seen;
+}
+
+/** Satu berkas progres milik novel aktif, dengan penjaga path-traversal-nya. */
+function _readProgressJson(novelTitle, filename, field) {
+    if (!novelTitle || !_visualNovelsDirectory) return {};
+    const novelPath = path.join(_visualNovelsDirectory, novelTitle);
+    if (!path.resolve(novelPath).startsWith(path.resolve(_visualNovelsDirectory))) return {};
+    const p = path.join(novelPath, filename);
+    if (!fs.existsSync(p)) return {};
+    const d = JSON.parse(fs.readFileSync(p, 'utf-8'));
+    return (d && typeof d[field] === 'object' && d[field]) || {};
 }
 
 // ---------- Story Vars → Hub bridge ----------
@@ -1192,6 +1643,22 @@ function _readStoryVarsSync(novelTitle) {
 // (afeksi, counter, route) tanpa perlu menulis flag satu-satu dari script.
 function persistStoryVars(reason) {
     try {
+        // Gerbangnya di DALAM fungsi, bukan di tiga pemanggilnya. Dua di antaranya
+        // ada di jalur akhir-chapter yang justru paling gampang dicapai preview,
+        // dan pemanggil keempat besok tidak akan tahu harus memasang penjaga.
+        if (!progressGate.allowSessionWrite('story-vars.json')) {
+            // Ditahan dari disk, tapi tetap terbaca di sesi preview yang sama lewat
+            // load_hub_flags source 'story-vars'.
+            const overlay = progressGate.overlayFromSession();
+            if (overlay && currentStoryTitle) {
+                overlay.writeDoc(currentStoryTitle, 'story-vars', {
+                    vars: (currentVNState && currentVNState.variables) || {},
+                    chapter: currentChapter,
+                    reason: (reason || 'update') + ' (preview)'
+                });
+            }
+            return;
+        }
         if (!currentStoryTitle || !_visualNovelsDirectory) return;
         const novelPath = path.join(_visualNovelsDirectory, currentStoryTitle);
         if (!path.resolve(novelPath).startsWith(path.resolve(_visualNovelsDirectory))) return; // anti path-traversal
@@ -1205,43 +1672,252 @@ function persistStoryVars(reason) {
     } catch (e) { console.error('[VN Engine] Gagal menyimpan story-vars:', e); }
 }
 
+/**
+ * Naskah runtime satu chapter beserta konteks identitas sesinya, dari potret yang sama.
+ *
+ * Dipakai setiap pintu yang memasang naskah dari disk ke sesi: gameplay, restore
+ * save, dan preview chapter. Metadata dibaca di bawah lock chapter yang sama
+ * dengan naskahnya; konteks yang dibaca belakangan (mis. saat pemain menekan
+ * simpan) bisa milik revisi lain kalau kreator menerapkan ID di tengah sesi.
+ *
+ * Kegagalan membaca identitas tidak pernah menggagalkan sesi. Naskahnya dibaca
+ * seperti sebelum D2, dan konteksnya ditandai tidak tersedia: save sesi ini
+ * ditulis tanpa blok identitas, dan chapter ber-ID tidak diberi kredit baca.
+ *
+ * @param {function(string):object} [readScriptOverride] pembaca naskah milik
+ *   pemanggil (readChapterScript dengan fs modul pemanggil). Restore dan preview
+ *   memakainya supaya naskahnya tetap dibaca lewat jalur yang sama seperti
+ *   sebelumnya; yang ditambahkan di sini cuma lock dan metadatanya.
+ * @returns {{read: object, identity: object|null}} `read` hasil readChapterScript.
+ *   `identity` null bila perakitan tidak memasang pembaca identitas.
+ */
+function readChapterSession(storyTitle, chapter, chapterDir, language, readScriptOverride) {
+    const readScript = typeof readScriptOverride === 'function'
+        ? readScriptOverride
+        : dir => readChapterScript({ chapterDir: dir, language, fsImpl: fs });
+    if (!_identityReader) return { read: readScript(chapterDir), identity: null };
+
+    let result;
+    try {
+        // Folder yang dibaca pembaca identitas diresolusi dari akar perakitan; yang
+        // diminta pemanggil diresolusi pemanggil. Kalau keduanya bukan folder yang
+        // sama, metadata itu milik chapter lain, jadi naskahnya tidak ikut dibaca.
+        result = _identityReader.readProgressIdentity({ storyTitle, chapter }, {
+            readScript: dir => (isSamePath(dir, chapterDir) ? readScript(dir) : null)
+        });
+    } catch (e) {
+        result = { ok: false, issues: [{ severity: 'error', code: 'PEMBACA_IDENTITAS_MELEMPAR', message: e.message }] };
+    }
+    if (result.ok && result.script) {
+        return {
+            read: result.script,
+            identity: {
+                available: true,
+                language,
+                projectMeta: result.projectMeta,
+                chapterMeta: result.chapterMeta,
+                issues: result.issues
+            }
+        };
+    }
+    const issues = (result.issues || []).slice();
+    if (result.ok) {
+        issues.push({ severity: 'error', code: 'FOLDER_SESI_BERBEDA',
+            message: 'Folder yang dibaca pembaca identitas bukan folder naskah sesi ini.' });
+    }
+    console.warn(`[VN Engine] Identitas ${storyTitle} / ${chapter} tidak terbaca (` +
+        issues.filter(i => i.severity === 'error').map(i => i.code).join(', ') +
+        '); sesi berjalan tanpa identitas.');
+    return { read: readScript(chapterDir), identity: { available: false, language, issues } };
+}
+
+// ---------- Context chapter yang dikirim main ----------
+// Coba Lagi boot extension (`vn-engine:retry-boot` di ipc-handlers.js) memuat ulang
+// dokumen player lalu mengirim context chapter sekali lagi. Isinya diambil dari
+// catatan ini, BUKAN dari renderer yang meminta: permintaan itu datang dari dokumen
+// yang baru saja menjalankan berkas extension yang gagal, dan dulu folder chapter,
+// path engine, serta preferensi save yang ia sebut ikut dikirim apa adanya ke
+// dokumen baru. Folder chapter lain di dalam visual_novels pun lolos pemeriksaan path.
+//
+// Catatan cuma sah untuk webContents yang benar-benar menerimanya, dan selama sesi
+// engine-nya masih sesi yang sama. Penanda sesinya objek currentVNState saat context
+// dikirim: tiap pintu yang memulai atau mengganti sesi (chapter baru, muat save, ulang
+// chapter, preview mengambil alih atau dipulihkan) memasang objek baru, sedangkan
+// boot yang gagal belum pernah mengirim ready sehingga objek itu belum tersentuh.
+const _sentChapterContexts = new Map();   // webContents.id -> { context, prelude, vnState }
+
+/**
+ * Kirim `vn-engine:set-chapter-context` ke dokumen player dan catat isinya.
+ * @param {object} webContents penerima
+ * @param {object} context
+ * @param {string} [prelude] script yang dijalankan di dokumen itu sebelum context
+ *   dikirim. Jendela preview player memasang penanda dan profil preview lewat sini,
+ *   dan dokumen hasil muat ulang butuh keduanya lagi.
+ */
+function sendChapterContext(webContents, context, prelude) {
+    if (!webContents || (typeof webContents.isDestroyed === 'function' && webContents.isDestroyed())) return;
+    if (webContents.id !== undefined && webContents.id !== null) {
+        let url = null;
+        try { url = typeof webContents.getURL === 'function' ? webContents.getURL() : null; } catch (e) { url = null; }
+        _sentChapterContexts.set(webContents.id, {
+            context: Object.assign({}, context),
+            prelude: prelude || '',
+            vnState: currentVNState,
+            // Dokumen yang menerima context ini. Dipakai potret state extension: sesudah
+            // jendela yang sama pindah ke hub atau custom player, catatan ini bukan lagi
+            // milik dokumen yang tampil.
+            url
+        });
+    }
+    // Generasi player baru di webContents ini: potret state extension yang masih
+    // menunggu jawaban generasi lama gugur di sini, bukan menunggu batas waktunya.
+    extensionStateSnapshot.contextReplaced(webContents);
+    if (prelude) webContents.executeJavaScript(prelude).catch(() => {});
+    webContents.send('vn-engine:set-chapter-context', context);
+}
+
+/**
+ * Catatan context terakhir yang main kirim ke webContents ini, selama sesinya masih
+ * sesi yang berjalan. null bila main belum pernah mengirim apa pun ke sana atau
+ * catatannya sudah basi.
+ */
+function sentChapterContextFor(webContents) {
+    const id = webContents ? webContents.id : undefined;
+    const record = (id === undefined || id === null) ? null : _sentChapterContexts.get(id);
+    if (!record) return null;
+    if (record.vnState !== currentVNState || record.context.storyTitle !== currentStoryTitle ||
+        record.context.chapter !== currentChapter) {
+        return null;
+    }
+    return record;
+}
+
+/**
+ * Catatan context terakhir untuk DOKUMEN yang sedang tampil di webContents ini, tanpa
+ * menilai sesi engine. Dipakai potret state extension dan Ulangi Chapter (VN-06 B).
+ *
+ * Dibaca MENTAH, bukan lewat sentChapterContextFor(): rollback mengganti objek
+ * currentVNState dengan salinan, dan pemeriksaan sesi di sana akan membuat save atau
+ * replay sesudah mundur satu baris ditolak. Pergantian sesi dinilai pemakainya
+ * lewat penanda sesi (sessionMarker).
+ *
+ * Yang tetap diperiksa: dokumen yang tampil masih dokumen penerima catatan itu.
+ * Custom player dan hub dimuat ke jendela yang sama tanpa context baru; tanpa
+ * pemeriksaan ini klaim state dari chapter sebelumnya membuat save custom player
+ * menunggu jawaban yang tidak akan pernah datang.
+ */
+function chapterContextForDocument(webContents) {
+    const id = webContents ? webContents.id : undefined;
+    const record = (id === undefined || id === null) ? null : (_sentChapterContexts.get(id) || null);
+    if (!record || !record.url || typeof webContents.getURL !== 'function') return record;
+    let url = null;
+    try { url = webContents.getURL(); } catch (e) { url = null; }
+    return url === record.url ? record : null;
+}
+
+/** Penanda sesi engine yang sedang berjalan (lihat `_sessionMarker`). */
+function sessionMarker() {
+    return _sessionMarker;
+}
+
+// Potret state extension untuk save (VN-06 B, extension-state-snapshot.js). Dipasang
+// di sini karena pengikatnya milik core: catatan context per dokumen dan penanda
+// sesi yang sedang berjalan.
+const extensionStateSnapshot = createExtensionStateSnapshot({
+    engineMarker: () => ({ vnState: _sessionMarker, storyTitle: currentStoryTitle, chapter: currentChapter }),
+    contextRecordFor: chapterContextForDocument,
+    sessionId: () => {
+        const token = progressGate.captureSessionToken();
+        return token ? token.sessionId : null;
+    }
+});
+
+/**
+ * Sumber player chapter, dengan path yang sama persis dengan yang dimuat
+ * proceedToPlayChapter(): chapter -> novel -> engine global. Pintu yang meminta
+ * persetujuan kode proyek (VN-06 D2) mengklasifikasi lewat sini, bukan resolver
+ * kedua atau field dari renderer.
+ */
+function resolveChapterPlayerSource(storyTitle, chapter) {
+    const appRoot = path.dirname(__dirname);
+    const novelDir = path.join(appRoot, 'aset', 'game', 'visual_novels', storyTitle);
+    return resolvePlayerSource(path.join(novelDir, chapter), path.join(appRoot, 'vn-player', 'player.html'), novelDir);
+}
+
 // ---------- Proceed to Play Chapter ----------
-function proceedToPlayChapter(storyTitle, chapter, allowInternet = true) {
+// `opsi.legacyTrust` = izin sekali pakai dari legacy-player-trust.js. Tanpa izin yang
+// cocok, chapter engine-shim/custom ditolak SEBELUM apa pun berubah: sesi, host, dan
+// jendela game tetap seperti sebelum panggilan. Pintu produk (startPlayChapter)
+// sudah menanyai pemain lebih dulu; yang sampai ke penolakan ini pemanggil lain.
+// Mengembalikan false bila ditolak.
+function proceedToPlayChapter(storyTitle, chapter, allowInternet = true, opsi = {}) {
+    const playerSource = resolveChapterPlayerSource(storyTitle, chapter);
+    if (legacyTrust.isLegacySource(playerSource) &&
+        !legacyTrust.consumeGrant(opsi.legacyTrust, storyTitle, chapter, playerSource)) {
+        console.warn(`[Security] ${storyTitle} / ${chapter} tidak dimuat: ${playerSource.kind} butuh persetujuan ` +
+            'kode proyek yang sah untuk chapter dan berkas player ini.');
+        return false;
+    }
     const _mainWindow = _getMainWindow();
     invalidateChoiceIntent();
+    // Diambil SEBELUM currentVNState ditimpa di bawah. Judul novel tidak bisa
+    // dipakai untuk menebak ini: pemanggil sudah memasangnya lewat setState
+    // sebelum fungsi ini jalan, jadi yang lama dan yang baru selalu terlihat sama.
+    const rngPlaythrough = currentVNState && currentVNState.rng;
     currentStoryTitle = storyTitle;
     currentChapter = chapter;
     console.log(`[VN Engine] Menyimpan info: Story='${storyTitle}', Chapter='${chapter}', Internet=${allowInternet}`);
 
     const chapterPath = path.join(path.dirname(__dirname), 'aset', 'game', 'visual_novels', storyTitle, chapter);
-    const scriptPath = resolveLocalizedScriptPath(chapterPath);
-    if (scriptPath.indexOf('script.json') < 0) console.log(`[VN Engine] Memuat skrip terlokalisasi: ${path.basename(scriptPath)}`);
 
     try {
-        const scriptContent = fs.readFileSync(scriptPath, 'utf-8');
-        currentVNScript = normalizeScript(JSON.parse(scriptContent));
+        // Naskah yang DIGERAKKAN engine memakai pembaca bersama (overlay-aware),
+        // sama dengan restore save dan preview dari disk. Jalur legacy
+        // (resolveLocalizedScriptPath + membaca berkasnya) cuma dipakai custom
+        // player, dan dibaca NANTI di cabang useBridge. Membacanya di sini membuat
+        // berkas legacy yang tidak dipilih tapi gagal dibaca (mis. script.<lang>.json
+        // ada tetapi EACCES) mematikan gameplay yang overlaynya sah.
+        const session = readChapterSession(storyTitle, chapter, chapterPath, getLanguage());
+        const read = session.read;
+        if (!read.ok) throw new Error(read.error || 'Naskah chapter tidak dapat dibaca.');
+        summarizeReaderDiagnostics(read).forEach(d => console[d.level](`[VN Engine] ${d.message}`));
+        currentVNScript = read.script;
+        currentVNIdentity = session.identity;
         currentVNIndex = 0;
         currentVNState = {
             backgroundStack: [{ type: null, src: null }],
             bgmState: { src: null, volume: undefined },
             lastSpeaker: null,
-            variables: {}
+            variables: {},
+            // Chapter berikutnya dalam playthrough yang sama meneruskan urutan
+            // undiannya; membuka chapter dari hub memulai urutan baru. Variabel
+            // cerita memang direset di kedua jalur, tapi urutan undian bukan
+            // variabel: pemain yang meneruskan cerita tidak sedang mengulang apa pun.
+            rng: (opsi.lanjutkanUrutan && rngSesi.periksaState(rngPlaythrough).ok)
+                ? rngSesi.salinState(rngPlaythrough)
+                : rngSesi.buatState()
         };
+        _sessionMarker = {};
         vnDialogueHistory = [];
         clearRollbackHistory('muat chapter baru');
+        console.log(`[VN Engine] Urutan undian sesi ${opsi.lanjutkanUrutan ? 'diteruskan' : 'dimulai baru'} (semai ${currentVNState.rng.semai}, langkah ${currentVNState.rng.langkah}).`);
         console.log(`[VN Engine] Skrip untuk ${chapter} berhasil dimuat.`);
 
         const novelPathNorm = path.join(path.dirname(__dirname), 'aset', 'game', 'visual_novels', storyTitle).replace(/\\/g, '/');
         const basePathNorm = chapterPath.replace(/\\/g, '/');
         const globalPlayerPath = path.join(path.dirname(__dirname), 'vn-player', 'player.html');
-        // D2: level novel ikut dipertimbangkan — chapter → novel → engine global.
-        const novelDirForPlayer = path.join(path.dirname(__dirname), 'aset', 'game', 'visual_novels', storyTitle);
-        const playerSource = resolvePlayerSource(chapterPath, globalPlayerPath, novelDirForPlayer);
         setPlayerAuthorityMode(playerSource.useBridge ? 'legacy-custom' : 'engine');
 
         if (playerSource.useBridge) {
             // Custom Player per-story: engine global di-bypass; player.html milik user
             // membaca script sendiri & menjalankan mekanismenya, dibantu VNPlayer API.
+            // Naskah custom player tetap jalur legacy: player itu menggerakkan
+            // interpreternya sendiri dan di luar cakupan overlay C2. Legacy baru
+            // dibaca di sini, setelah player ini benar-benar terpilih.
+            if (_globalPlayerHost) _globalPlayerHost.close('custom-player');
+            const scriptPath = resolveLocalizedScriptPath(chapterPath);
+            if (scriptPath.indexOf('script.json') < 0) console.log(`[VN Engine] Memuat skrip terlokalisasi: ${path.basename(scriptPath)}`);
+            const scriptContent = fs.readFileSync(scriptPath, 'utf-8');
             console.log(`[VN Engine] Memuat Custom Player: ${playerSource.filePath}`);
             _mainWindow.loadFile(playerSource.filePath);
             _mainWindow.webContents.once('did-finish-load', () => {
@@ -1270,10 +1946,20 @@ function proceedToPlayChapter(storyTitle, chapter, allowInternet = true) {
         // tipis milik chapter yang me-link engine bersama, jadi kreator bisa
         // menambahkan markup/CSS/JS sendiri tanpa memutus hubungan ke engine.
         const isShim = playerSource.kind === 'engine-shim';
+        // Player global milik host terisolasi bila perakit memasangnya (VN-06 C2).
+        // Shim tetap jalur kompatibilitas di jendela utama: markup dan script-nya
+        // milik kreator dan masih me-require Node. Keputusan internet dari dialog
+        // keamanan ikut ke host dan berlaku di session player-nya (VN-06 D1); jalur
+        // ber-Node di bawah tidak punya penyaring yang membacanya.
+        if (!isShim && _globalPlayerHost) {
+            _globalPlayerHost.openChapter({ storyTitle, chapter, allowInternet: allowInternet === true, reason: 'play' });
+            return;
+        }
+        if (_globalPlayerHost) _globalPlayerHost.close('engine-shim');
         if (isShim) console.log(`[VN Engine] Memuat Engine Shim (scope: ${playerSource.scope}): ${playerSource.filePath}`);
         _mainWindow.loadFile(isShim ? playerSource.filePath : globalPlayerPath);
         _mainWindow.webContents.once('did-finish-load', () => {
-            _mainWindow.webContents.send('vn-engine:set-chapter-context', {
+            sendChapterContext(_mainWindow.webContents, {
                 storyTitle,
                 chapter,
                 basePath: basePathNorm,
@@ -1300,8 +1986,13 @@ function resetState() {
         backgroundStack: [{ type: null, src: null }],
         bgmState: { src: null, volume: undefined },
         lastSpeaker: null,
-        variables: {}
+        variables: {},
+        // Mengulang chapter berarti mencoba lagi, bukan memutar rekaman: undiannya
+        // memang boleh jatuh berbeda. Yang tidak boleh adalah reseed di jalur yang
+        // pemain kira melanjutkan, dan itu tidak lewat sini.
+        rng: rngSesi.buatState()
     };
+    _sessionMarker = {};
     vnDialogueHistory = [];
     clearRollbackHistory('reset state');
 }
@@ -1315,6 +2006,7 @@ function getState() {
         vnDialogueHistory,
         currentStoryTitle,
         currentChapter,
+        currentVNIdentity,
         playerAuthorityMode: _currentPlayerAuthorityMode
     };
 }
@@ -1333,9 +2025,19 @@ function setState(newState) {
     if (newState.currentVNScript !== undefined || newState.currentVNIndex !== undefined || newState.currentVNState !== undefined) {
         invalidateChoiceIntent();
     }
-    if (newState.currentVNScript !== undefined) currentVNScript = newState.currentVNScript;
+    if (newState.currentVNScript !== undefined) {
+        currentVNScript = newState.currentVNScript;
+        // Konteks identitas milik naskah yang dipasang BERSAMANYA. Naskah baru tanpa
+        // konteks berarti sesi tanpa konteks, bukan sesi yang meminjam metadata
+        // naskah sebelumnya.
+        currentVNIdentity = null;
+    }
+    if (newState.currentVNIdentity !== undefined) currentVNIdentity = newState.currentVNIdentity;
     if (newState.currentVNIndex !== undefined) currentVNIndex = newState.currentVNIndex;
-    if (newState.currentVNState !== undefined) currentVNState = newState.currentVNState;
+    if (newState.currentVNState !== undefined) {
+        currentVNState = newState.currentVNState;
+        _sessionMarker = {};
+    }
     if (newState.vnDialogueHistory !== undefined) vnDialogueHistory = newState.vnDialogueHistory;
     if (newState.currentStoryTitle !== undefined) currentStoryTitle = newState.currentStoryTitle;
     if (newState.currentChapter !== undefined) currentChapter = newState.currentChapter;
@@ -1359,13 +2061,26 @@ module.exports = {
     getChapterListData,
     getNextChapterSync,
     resolveNavigationTarget,
+    describeNavigationTarget,
+    // Diekspor supaya pemakai statis dapat mengevaluasi targetConcat dengan aturan
+    // operand yang sama persis, tanpa story-navigation menariknya balik ke dalam
+    // dirinya dan bergantung pada interpreter.
+    resolveOperand,
     handleJump,
     commitChoiceTarget,
+    resumeAnsweredChoice,
     prepareChoiceIntentPayload,
     resolveChoiceIntent,
     invalidateChoiceIntent,
     processAndSendVNUpdate,
     proceedToPlayChapter,
+    resolveChapterPlayerSource,
+    sendChapterContext,
+    sentChapterContextFor,
+    chapterContextForDocument,
+    sessionMarker,
+    extensionStateSnapshot,
+    readChapterSession,
     resetState,
     getState,
     setState,
@@ -1376,10 +2091,19 @@ module.exports = {
     persistStoryVars,
     setTargetWindow,
     getTargetWindow,
+    setSessionSink,
+    hasSessionSink,
+    setGlobalPlayerHost,
     getLanguage,
     setLanguage,
     setPlayerAuthorityMode,
     setProgressReporter,
+    setSeenTracker,
+    setIdentitySeenTracker,
+    flushSeenTrackers,
+    setIdentityReader,
+    getIdentityReader,
+    setAutoSaver,
     urutanChapterUtama,
     resolveLocalizedScriptPath,
     requestPrevLine,

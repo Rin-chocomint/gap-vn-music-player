@@ -30,6 +30,14 @@ function isPathSafe(targetPath, allowedBase) {
     return resolved.startsWith(basePrefix) || resolved === resolvedBase;
 }
 
+// Dua path menunjuk berkas yang sama? Perbandingannya harus memakai semantik
+// yang sama dengan isPathSafe(), termasuk ketidakpekaan huruf besar-kecil di
+// Windows. Tanpa ini, pemeriksaan "backup jangan menimpa sumbernya" bisa lolos
+// cuma karena satu pihak menulis drive-nya `C:` dan yang lain `c:`.
+function isSamePath(a, b) {
+    return comparablePath(a) === comparablePath(b);
+}
+
 /**
  * Memastikan nilai adalah SATU nama file/folder, bukan path bebas.
  *
@@ -113,6 +121,7 @@ function resolveNovelChapterPath(visualNovelsRoot, storyTitle, chapter) {
 
 module.exports = {
     isPathSafe,
+    isSamePath,
     validatePathComponent,
     resolvePathWithinRoot,
     resolveNovelChapterPath

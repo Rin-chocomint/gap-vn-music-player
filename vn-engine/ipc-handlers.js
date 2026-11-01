@@ -12,10 +12,13 @@ const extensionValidator = require('./extension-validator');
 const previewManager = require('./preview-manager');
 const { resolveHubSource } = require('./hub-source-resolver');
 const hubScaffolder = require('./hub-scaffolder');
+const { createNovelWriteScope } = require('./novel-write-scope');
 const targetViewport = require('./target-viewport');
 const hostViewport = require('./host-viewport');
 const novelRpc = require('./novel-rpc');
 const { resolveEffectiveThemeFiles, toVersionedFileUrl } = require('./player-theme-resolver');
+const { createStoryContinuation } = require('./story-continuation');
+const legacyTrust = require('./legacy-player-trust');
 
 // State tracking untuk permission internet per-novel
 let novelSecurityPermissions = {};
@@ -32,6 +35,11 @@ let _lastPlayed = null;
 // tampil bagi pemain yang belum menekan Mulai.
 let _updateRpc = null;
 let _visualNovelsDir = null;
+
+// Pintu tulis materialisasi hub novel generated lama (VN-07 C3D), dari koordinator
+// perakitan yang SAMA dengan writer novel lain. Dipakai returnToNovelHub dan dioper
+// ke preview hub; keduanya tidak pernah memegang lease lain saat memanggilnya.
+let _localHubScope = null;
 
 /** Gambar RPC milik sebuah novel, atau undefined bila tidak diatur. */
 function _gambarRpcNovel(storyTitle) {
@@ -57,16 +65,134 @@ function sanitizePathComponent(name) {
     return name.replace(/[\/\\:*?"<>|\x00-\x1f]/g, '_').replace(/^\.\.?$/, '_').replace(/\.\./g, '_');
 }
 
+// =============================================
+// KELANJUTAN CERITA: yang mengirim harus pemilik sesi yang digerakkannya
+// =============================================
+// Handler di bawah ini semuanya memindahkan cerita: maju satu baris, menjawab
+// pilihan, menuntaskan transisi, menyerahkan isian teks. Dulu tak satu pun
+// memeriksa siapa pengirimnya, dan itu lubang yang tidak kelihatan sampai preview
+// masuk: pekerjaan yang dijadwalkan sebuah sesi preview (QTE, jeda media, command
+// async, kelanjutan sesudah transisi) selesai BELAKANGAN. Saat kreator menekan
+// stop, sesi gameplay sudah dipulihkan, lalu kelanjutan milik preview mendarat di
+// situ dan memajukan cerita PEMAIN satu baris tanpa ada yang memintanya. Kalau
+// baris itu kebetulan `custom`, riwayat rollback-nya sekalian dibuang.
+//
+// Yang menilai preview-manager, karena cuma dia yang tahu sesi mana yang sedang
+// berjalan dan siapa pemiliknya. Dua bentuk bukti diterima, dan keduanya perlu:
+// token yang dititipkan payload saat pekerjaan dibuat (satu-satunya yang bisa
+// membedakan dua sesi berurutan di webview yang sama), dan identitas pengirim
+// untuk kiriman yang tidak membawa token sama sekali (custom player milik kreator
+// dan novel lama tidak tahu-menahu soal token, dan menolak semuanya berarti
+// novel-novel itu berhenti bisa dimainkan).
+function _tokenOf(envelope) {
+    return (envelope && typeof envelope === 'object') ? envelope.sessionToken : undefined;
+}
+
+function _allowContinuation(event, envelope, channel) {
+    if (previewManager.acceptsContinuation(event && event.sender, _tokenOf(envelope))) return true;
+    console.warn('[VN Engine] ' + channel + ' diabaikan: pekerjaan itu milik sesi yang sudah berakhir, ' +
+        'bukan sesi yang sedang berjalan.');
+    return false;
+}
+
+// Dokumen player yang sedang diganti main karena Ulangi Chapter (VN-06 B). Sesi
+// engine sudah direset saat permintaan replay diterima; kelanjutan yang masih
+// dikirim dokumen lama sebelum ia dibongkar (klik, auto, command yang baru selesai)
+// tidak membawa token yang membedakannya dari sesi baru, jadi ditolak sampai dokumen
+// penggantinya selesai dimuat. Ready dokumen baru baru datang sesudah itu.
+const _replacedDocuments = new Set();   // webContents.id
+
+// Jawaban untuk kelanjutan yang ditolak atau gugur. Kanal invoke butuh jawaban yang
+// bisa dibaca pemanggilnya; kanal `send` tidak membaca apa pun.
+function _refusedContinuation(channel) {
+    return channel === 'set-variable' ? { ok: false, reason: 'sesi kedaluwarsa' } : undefined;
+}
+
+// Selama state extension sebuah player sedang dipotret untuk save, kelanjutan
+// dari player itu ditahan lalu dijalankan berurutan sesudah jawabannya datang (atau
+// gagal). Kelanjutan yang tertahan juga tanda bahwa renderer sudah maju melewati
+// titik potret engine; potretnya diulang. Bila sesi atau dokumen pemilik potret itu
+// berganti selama menunggu, kelanjutannya gugur, tidak dijalankan pada sesi baru.
+// Lihat extension-state-snapshot.js.
+//
+// Sesi yang dipegang player global terisolasi (VN-06 C2) tidak digerakkan kanal
+// lama sama sekali. Dokumen itu bicara lewat pintu capability; yang masih bisa
+// mengirim ke kanal ini cuma dokumen lain, misalnya shim chapter sebelumnya yang
+// kirimannya masih di jalan saat chapter berikutnya dibuka terisolasi. Berlaku juga
+// untuk kanal yang mereset atau mengganti sesi (Ulangi Chapter, chapter berikutnya):
+// klik kedua di layar akhir shim jangan sampai mereset sesi terisolasi yang baru
+// dibuka klik pertama. Host memanggil fungsi yang sama langsung, tidak lewat sini.
+function _isolatedSessionRefuses(channel) {
+    if (typeof engineCore.hasSessionSink !== 'function' || !engineCore.hasSessionSink()) return false;
+    console.warn('[VN Engine] ' + channel + ' diabaikan: sesi yang berjalan milik player global terisolasi.');
+    return true;
+}
+
+// Penilai umur intent yang menunggu dialog keamanan (lihat playChapterCanonical).
+// Tanpa penilai (hub, play-chapter) perilakunya tetap seperti dulu. Penilai yang
+// melempar dibaca basi: webContents yang sudah hancur melempar dari getURL().
+function _intentStillCurrent(isIntentCurrent) {
+    if (typeof isIntentCurrent !== 'function') return true;
+    try {
+        return isIntentCurrent() === true;
+    } catch (e) {
+        return false;
+    }
+}
+
+// Dokumen kanal lama yang menyatakan intent: dokumen itu masih yang tampil di
+// webContents pengirimnya. Hash diabaikan, sama dengan pintu capability. Reload ke
+// URL yang sama tidak terlihat dari sini; yang memicunya untuk dokumen ber-Node
+// (Ulangi Chapter, chapter atau save lain) sudah mengganti penanda sesi lebih dulu.
+// Penilainya dipakai bersama pintu muat save (VN-06 D2), jadi tinggal di
+// legacy-player-trust.js.
+const _senderDocumentOwner = legacyTrust.senderDocumentOwner;
+
+// Player global produk. Dokumen ber-Node lain yang menerima context chapter dari
+// main adalah engine-shim milik novel: memuat ulangnya menjalankan kode proyek lagi.
+const GLOBAL_PLAYER_PATH = path.join(path.dirname(__dirname), 'vn-player', 'player.html');
+
+function _isLegacyDocument(sender) {
+    const file = legacyTrust.documentPath(sender);
+    return !!file && !legacyTrust.samePath(file, GLOBAL_PLAYER_PATH);
+}
+
+function _heldContinuation(channel, handler) {
+    return (event, ...args) => {
+        const sender = event && event.sender;
+        if (_isolatedSessionRefuses(channel)) return _refusedContinuation(channel);
+        if (sender && _replacedDocuments.has(sender.id)) {
+            console.warn('[VN Engine] ' + channel + ' diabaikan: dokumen player ini sedang diganti (Ulangi Chapter).');
+            return _refusedContinuation(channel);
+        }
+        const held = engineCore.extensionStateSnapshot.holdContinuation(event, channel, () => handler(event, ...args),
+            _refusedContinuation(channel));
+        if (!held) return handler(event, ...args);
+        held.catch((error) => console.error('[VN Engine] ' + channel + ' yang ditahan gagal saat dilepas:', error));
+        return held;
+    };
+}
+
 /**
  * Registrasi semua IPC handler VN engine
  * @param {object} deps - Dependencies dari main.js
  * @param {function} deps.getMainWindow - Fungsi untuk ambil mainWindow
  * @param {string} deps.visualNovelsDirectory - Path ke folder visual_novels
+ * @param {object} deps.chapterCoordinator - Koordinator perakitan engine (wajib)
  * @param {function} deps.updateRpcActivity - Fungsi update Discord RPC
  * @param {object} deps.versionsManifest - Manifest versi & security
  */
 function registerHandlers(deps) {
     const { getMainWindow, visualNovelsDirectory, updateRpcActivity, versionsManifest } = deps;
+    // Dirakit paling awal: tanpa koordinator yang lengkap tidak ada satu handler pun
+    // yang terpasang, alih-alih runtime yang diam-diam memmaterialisasi hub tanpa lock.
+    _localHubScope = createNovelWriteScope({
+        coordinator: deps.chapterCoordinator,
+        visualNovelsRoot: visualNovelsDirectory,
+        owner: 'ipc-handlers.registerHandlers'
+    });
+    // Langkah core yang sama dipakai pintu capability player terisolasi.
+    const continuation = createStoryContinuation(engineCore);
     _updateRpc = updateRpcActivity || null;
     _visualNovelsDir = visualNovelsDirectory || null;
     const trustedDomains = versionsManifest?.security?.trustedDomains || [];
@@ -224,7 +350,19 @@ function registerHandlers(deps) {
     // `vn-engine:play-next-chapter` dan main process me-resolve targetnya sebelum
     // masuk ke fungsi yang sama. Dengan begitu security scan, permission, RPC,
     // lifecycle Hub, serta resolver global/engine-shim/custom tidak bercabang.
-    const playChapterCanonical = async (storyTitle, chapter) => {
+    //
+    // `isIntentCurrent` (opsional) diikat pemanggil SEBELUM fungsi ini dipanggil dan
+    // dinilai sesudah dialog keamanan, sebelum efek apa pun (lihat playNextChapter).
+    // Di atasnya selalu ada dua pengikat milik pipeline sendiri (VN-06 D2): penanda
+    // sesi saat maksud diterima, dan nomor maksud navigasi. Permintaan yang lebih baru
+    // dari pintu mana pun (hub, chapter berikutnya, muat save) membuat jawaban dialog
+    // yang masih terbuka basi, lanjut maupun batal.
+    //
+    // engine-shim dan custom player (sumber selain 'global' dari resolver core) tidak
+    // memakai dialog pemindai di bawah. Mereka selalu ditanya persetujuan menjalankan
+    // kode proyek, walau pemindai bersih; temuan pemindai, bila ada, digabung ke dialog
+    // yang sama supaya pemain tidak ditanya dua kali untuk satu pemuatan.
+    const playChapterCanonical = async (storyTitle, chapter, opsi = {}, isIntentCurrent = null) => {
         const mainWindow = getMainWindow();
         if (!mainWindow) return false;
 
@@ -233,6 +371,11 @@ function registerHandlers(deps) {
             dialog.showErrorBox('Gagal Membuka Chapter', 'Novel atau chapter tujuan tidak valid.');
             return false;
         }
+
+        const latestNavigation = legacyTrust.beginNavigation();
+        const sessionAtIntent = engineCore.sessionMarker();
+        const intentCurrent = () => latestNavigation() && engineCore.sessionMarker() === sessionAtIntent &&
+            _intentStillCurrent(isIntentCurrent);
 
         console.log(`[Security] Memulai security scan: ${storyTitle} / ${chapter}`);
 
@@ -265,6 +408,33 @@ function registerHandlers(deps) {
 
         console.log('[Security] Scan selesai:', scanResult.hasSecurityConcerns ? 'ADA MASALAH' : 'BERSIH');
 
+        const playerSource = engineCore.resolveChapterPlayerSource(storyTitle, chapter);
+        if (legacyTrust.isLegacySource(playerSource)) {
+            const scanMessage = scanResult.hasSecurityConcerns
+                ? securityScanner.buildWarningMessage(scanResult,
+                    securityScanner.readNovelMetadata(storyTitle, visualNovelsDirectory))
+                : null;
+            const decision = await legacyTrust.requestTrust({
+                dialog, window: mainWindow, storyTitle, chapter, source: playerSource, scanMessage,
+                isIntentCurrent: intentCurrent,
+                resolveSource: () => engineCore.resolveChapterPlayerSource(storyTitle, chapter)
+            });
+            if (decision.outcome === 'proceed') {
+                // Tanpa pilihan internet: jalur ber-Node tidak punya penyaring yang bisa
+                // menegakkannya, jadi yang dicatat apa adanya (tidak dibatasi).
+                return startPlayChapter(storyTitle, chapter, true, deps,
+                    Object.assign({}, opsi, { legacyTrust: decision.grant }));
+            }
+            if (decision.outcome === 'cancel') {
+                returnToNovelHub(storyTitle, mainWindow);
+            } else if (decision.outcome === 'source-changed' && dialog && typeof dialog.showErrorBox === 'function') {
+                dialog.showErrorBox('Chapter Tidak Dibuka',
+                    'Berkas player chapter ini berubah selama menunggu persetujuan, jadi persetujuan tadi tidak dipakai. ' +
+                    'Buka chapter ini lagi untuk meninjau ulang.');
+            }
+            return false;
+        }
+
         if (scanResult.hasSecurityConcerns) {
             const novelInfo = securityScanner.readNovelMetadata(storyTitle, visualNovelsDirectory);
             const message = securityScanner.buildWarningMessage(scanResult, novelInfo);
@@ -286,6 +456,17 @@ function registerHandlers(deps) {
                 noLink: true
             });
 
+            // Dialog ini bisa terbuka lama, dan keadaan di belakangnya tidak ikut
+            // berhenti: hub membuka chapter lain, dokumen player diganti atau ditutup.
+            // Jawaban untuk pemilik yang sudah berganti dibuang dua arah. Lanjut akan
+            // membuka chapter milik sesi lama di atas sesi baru; batal akan melempar
+            // pemain sesi baru ke hub novel lama. Pemiliknya TIDAK diambil ulang di sini.
+            if (!intentCurrent()) {
+                console.warn(`[Security] Jawaban dialog untuk ${storyTitle} / ${chapter} dibuang: ` +
+                    'sesi atau dokumen yang meminta sudah berganti.');
+                return false;
+            }
+
             const userDecision = {
                 proceed: result.response !== buttons.length - 1,
                 allowInternet: hasExternalUrls ? result.response === 0 : true
@@ -293,55 +474,94 @@ function registerHandlers(deps) {
 
             if (userDecision.proceed) {
                 console.log(`[Security] User melanjutkan. Akses internet: ${userDecision.allowInternet}`);
-                startPlayChapter(storyTitle, chapter, userDecision.allowInternet, deps);
-                return true;
+                return startPlayChapter(storyTitle, chapter, userDecision.allowInternet, deps, opsi);
             } else {
                 console.log('[Security] User membatalkan. Kembali ke hub.');
                 returnToNovelHub(storyTitle, mainWindow);
                 return false;
             }
         } else {
-            startPlayChapter(storyTitle, chapter, true, deps);
-            return true;
+            return startPlayChapter(storyTitle, chapter, true, deps, opsi);
         }
     };
 
+    // Hub dan custom player (VNPlayer.playChapter/replayChapter). Dokumen pengirim jadi
+    // pemilik maksud: jawaban dialog yang tiba sesudah dokumen itu berganti dibuang.
     ipcMain.on('play-chapter', async (event, { storyTitle, chapter } = {}) => {
-        await playChapterCanonical(storyTitle, chapter);
+        await playChapterCanonical(storyTitle, chapter, {}, _senderDocumentOwner(event && event.sender));
     });
+
+    // Keputusan internet untuk pintu yang tidak bertanya (muat save ke player global
+    // terisolasi, VN-06 D1): jawaban pipeline di atas saat pemain TIDAK ditawari
+    // pilihan internet. Naskah/folder yang memicu tawaran "Jalankan Tanpa Internet"
+    // dijawab false karena belum ada yang mengizinkannya. Hasil pindai yang tidak
+    // utuh (naskah hilang atau rusak) juga false.
+    const networkAllowedWithoutPrompt = (storyTitle, chapter) => {
+        const { novelDir, chapterDir } = resolveNovelChapterPath(visualNovelsDirectory, storyTitle, chapter);
+        if (!chapterDir) return false;
+        const scriptWarnings = securityScanner.scanNovelScript(path.join(chapterDir, 'script.json'), trustedDomains);
+        if (!scriptWarnings || scriptWarnings.error || typeof scriptWarnings.hasExternalUrls !== 'boolean') return false;
+        const folderWarnings = securityScanner.scanNovelFolder(novelDir, trustedDomains);
+        const external = (folderWarnings && folderWarnings.externalResources) || [];
+        return !scriptWarnings.hasExternalUrls && external.length === 0;
+    };
 
     // Tombol ending hanya menyatakan intent. Target selalu diambil dari state
     // engine + resolver canonical agar payload renderer tidak dapat memilih target
     // lain, urutan manifest dihormati, side story tidak tersisip, dan chapter
     // terakhir/terkunci tidak membuka chapter apa pun.
-    ipcMain.on('vn-engine:play-next-chapter', async () => {
+    //
+    // Pemilik intent diikat di sini, sebelum pipeline sempat menunggu dialog keamanan:
+    // penanda sesi, novel/chapter asal, dan `ownerCurrent` dokumen peminta dari
+    // pemanggil (host terisolasi atau kanal lama). Novel/chapter ikut dibandingkan
+    // karena startPlayChapter memasangnya sebelum proceedToPlayChapter mengganti
+    // penanda, dan naskah yang gagal dibaca di sana meninggalkan penanda lama.
+    const playNextChapter = async (ownerCurrent) => {
         if (previewManager.isInPreviewMode() || previewManager.isInChapterPreviewMode()) {
             console.log('[VN Engine] Play next chapter diabaikan selama preview.');
-            return;
+            return false;
         }
 
         const nextChapter = engineCore.getNextChapterSync();
         if (!nextChapter) {
             console.log('[VN Engine] Tidak ada chapter berikutnya yang dapat dimainkan.');
-            return;
+            return false;
         }
 
-        const { currentStoryTitle } = engineCore.getState();
-        await playChapterCanonical(currentStoryTitle, nextChapter);
+        const { currentStoryTitle, currentChapter } = engineCore.getState();
+        const session = engineCore.sessionMarker();
+        const isIntentCurrent = () => {
+            const state = engineCore.getState();
+            return engineCore.sessionMarker() === session &&
+                state.currentStoryTitle === currentStoryTitle && state.currentChapter === currentChapter &&
+                (typeof ownerCurrent !== 'function' || ownerCurrent() === true);
+        };
+        return playChapterCanonical(currentStoryTitle, nextChapter, { lanjutkanUrutan: true }, isIntentCurrent);
+    };
+    ipcMain.on('vn-engine:play-next-chapter', async (event) => {
+        if (_isolatedSessionRefuses('vn-engine:play-next-chapter')) return;
+        await playNextChapter(_senderDocumentOwner(event && event.sender));
     });
 
     // ---- Engine Ready ----
-    ipcMain.on('vn-engine:ready', () => {
+    // Ikut digerbang: 'ready' dari permukaan yang bukan pemilik sesi sekarang akan
+    // mengirim ulang baris milik sesi lain ke jendela yang bukan tujuannya.
+    ipcMain.on('vn-engine:ready', _heldContinuation('vn-engine:ready', (event, envelope) => {
+        if (!_allowContinuation(event, envelope, 'vn-engine:ready')) return;
+        // Namespace state extension yang dipulihkan generasi ini. Save berikutnya
+        // dari jendela ini wajib membawa semuanya (extension-state-snapshot.js).
+        engineCore.extensionStateSnapshot.noteReady(event && event.sender, envelope);
         console.log('[VN Engine] Renderer siap. Mengirim baris pertama.');
         if (previewManager.isInPreviewMode()) {
             previewManager.getProcessPreviewLabelUpdate()();
         } else {
-            engineCore.processAndSendVNUpdate();
+            continuation.ready();
         }
-    });
+    }));
 
     // ---- Request Next Line ----
-    ipcMain.on('vn-engine:request-next-line', () => {
+    ipcMain.on('vn-engine:request-next-line', _heldContinuation('request-next-line', (event, envelope) => {
+        if (!_allowContinuation(event, envelope, 'request-next-line')) return;
         if (previewManager.isInPreviewMode()) {
             const state = engineCore.getState();
             if (state.currentVNState.pendingJump) {
@@ -354,17 +574,8 @@ function registerHandlers(deps) {
             previewManager.getProcessPreviewLabelUpdate()();
             return;
         }
-
-        const state = engineCore.getState();
-        if (state.currentVNState.pendingJump) {
-            const target = state.currentVNState.pendingJump;
-            delete state.currentVNState.pendingJump;
-            engineCore.commitChoiceTarget(target);
-        } else {
-            engineCore.incrementIndex();
-        }
-        engineCore.processAndSendVNUpdate();
-    });
+        continuation.next();
+    }));
 
     // ---- Set Variable (dari custom command / minigame) ----
     // Membiarkan command kustom menaruh hasilnya (skor minigame, kata pilihan,
@@ -376,26 +587,26 @@ function registerHandlers(deps) {
     // sendiri sesudah invoke ini resolve. Memakai applySetVar yang sama dengan
     // entri `set_var`/`choice.setVariable`, jadi semua operator (=, +=, dst.)
     // konsisten. Return {ok} agar pemanggil bisa await sebelum lanjut.
-    ipcMain.handle('vn-engine:set-variable', (event, { name, op, value } = {}) => {
-        if (!name) return { ok: false, reason: 'name kosong' };
-        const state = engineCore.getState();
-        if (!state || !state.currentVNState) return { ok: false, reason: 'tak ada state' };
-        if (!state.currentVNState.variables) state.currentVNState.variables = {};
-        engineCore.applySetVar(state.currentVNState.variables, name, op || '=', value);
-        return { ok: true };
-    });
+    ipcMain.handle('vn-engine:set-variable', _heldContinuation('set-variable', (event, { name, op, value, sessionToken } = {}) => {
+        // Command async yang selesai sesudah sesinya bubar tidak boleh menaruh
+        // hasilnya ke variabel sesi yang sedang berjalan sekarang.
+        if (!_allowContinuation(event, { sessionToken }, 'set-variable')) return { ok: false, reason: 'sesi kedaluwarsa' };
+        return continuation.setVariable(name, op, value);
+    }));
 
     // ---- Request Prev Line (rollback satu baris) ----
     // Player global: tombol ◀ / scroll-wheel ke atas. Diabaikan diam-diam bila
     // riwayat kosong (baris pertama / terpotong batas choice-custom) atau saat
     // preview label (alur preview punya state juggling sendiri).
-    ipcMain.on('vn-engine:request-prev-line', () => {
+    ipcMain.on('vn-engine:request-prev-line', _heldContinuation('request-prev-line', (event, envelope) => {
+        if (!_allowContinuation(event, envelope, 'request-prev-line')) return;
         if (previewManager.isInPreviewMode()) return;
-        engineCore.requestPrevLine();
-    });
+        continuation.prev();
+    }));
 
     // ---- Choice Made ----
-    ipcMain.on('vn-engine:choice-made', (event, intent) => {
+    ipcMain.on('vn-engine:choice-made', _heldContinuation('choice-made', (event, intent, envelope) => {
+        if (!_allowContinuation(event, envelope, 'choice-made')) return;
         if (previewManager.isInPreviewMode()) {
             const state = engineCore.getState();
             const resolved = engineCore.resolveChoiceIntent(intent);
@@ -448,113 +659,25 @@ function registerHandlers(deps) {
         }
 
         // === Handler normal (bukan preview) ===
-        const state = engineCore.getState();
-        let choice;
-        let originalChoiceLine;
-
-        // Compatibility branch TERBATAS untuk Custom Player lama yang menjalankan
-        // interpreter sendiri. Player global dan engine-shim tidak pernah masuk
-        // cabang ini, sehingga object forged dari renderer tidak menjadi authority.
-        const isLegacyCustomPayload = state.playerAuthorityMode === 'legacy-custom' &&
-            intent && typeof intent === 'object' && !Array.isArray(intent) &&
-            intent.choiceToken === undefined && intent.optionIndex === undefined;
-        if (isLegacyCustomPayload) {
-            console.warn('[VN Engine] Custom Player memakai payload choice legacy; migrasikan ke interpreter/API miliknya sendiri.');
-            choice = intent;
-            originalChoiceLine = state.currentVNScript[state.currentVNIndex];
-            if (!originalChoiceLine || originalChoiceLine.type !== 'choice') return;
-        } else {
-            const resolved = engineCore.resolveChoiceIntent(intent);
-            if (!resolved.ok) {
-                console.warn(`[VN Engine] Intent choice ditolak: ${resolved.reason}`);
-                return;
+        // Payload dialog otomatis dikirim ke jendela utama apa adanya, tanpa token
+        // sesi, sama seperti sebelum langkahnya dipindah ke story-continuation.js.
+        continuation.choose(intent, {
+            allowLegacyCustom: true,
+            sendAutoDialogue: (payload) => {
+                const mainWindow = getMainWindow();
+                if (mainWindow) mainWindow.webContents.send('vn-engine:update-display', payload);
             }
-            choice = resolved.choice;
-            originalChoiceLine = resolved.entry;
-        }
-
-        // Batas rollback baru dibuat SETELAH intent tervalidasi. Payload forged
-        // tidak boleh menghapus kemampuan pemain untuk rollback/memilih ulang.
-        engineCore.clearRollbackHistory('choice dijawab');
-        const choiceText = engineCore.interpolateVars(choice.text, state.currentVNState.variables || {});
-
-        if (choice.setVariable) {
-            if (!state.currentVNState.variables) state.currentVNState.variables = {};
-            engineCore.applySetVar(state.currentVNState.variables, choice.setVariable.name, choice.setVariable.op, choice.setVariable.value, choice.setVariable.index);
-        }
-
-        if (originalChoiceLine.autoDialogue && choiceText) {
-            const autoDialoguePayload = {
-                type: 'dialogue',
-                text: choiceText,
-                bgm: state.currentVNState.lastBgmState?.src,
-                bgmVolume: state.currentVNState.lastBgmState?.volume,
-                background: state.currentVNState.backgroundStack[state.currentVNState.backgroundStack.length - 1]?.src,
-                backgroundMode: state.currentVNState.backgroundStack[state.currentVNState.backgroundStack.length - 1]?.mode,
-                sprite: originalChoiceLine.sprite,
-                sprite2: originalChoiceLine.sprite2,
-                spriteCenter: originalChoiceLine.spriteCenter,
-                spriteAnim: originalChoiceLine.spriteAnim,
-                sprite2Anim: originalChoiceLine.sprite2Anim,
-                spriteCenterAnim: originalChoiceLine.spriteCenterAnim,
-                spriteScale: originalChoiceLine.spriteScale,
-                sprite2Scale: originalChoiceLine.sprite2Scale,
-                spriteCenterScale: originalChoiceLine.spriteCenterScale,
-                charSprites: originalChoiceLine.charSprites
-            };
-
-            if (originalChoiceLine.autoDialogue === 'character' && state.currentVNState.lastSpeaker) {
-                autoDialoguePayload.speaker = state.currentVNState.lastSpeaker;
-            }
-
-            if (autoDialoguePayload.speaker) {
-                state.vnDialogueHistory.push({ speaker: autoDialoguePayload.speaker, text: autoDialoguePayload.text });
-            }
-
-            const mainWindow = getMainWindow();
-            if (mainWindow) mainWindow.webContents.send('vn-engine:update-display', autoDialoguePayload);
-
-            state.currentVNState.pendingJump = choice.jump;
-            return;
-        }
-
-        engineCore.commitChoiceTarget(choice.jump);
-        engineCore.processAndSendVNUpdate();
-    });
+        });
+    }));
 
     // ---- Text Input Submitted (choice.inputType === 'text') ----
-    // Kontrak lebih sederhana dari choice-made: entry ini murni linear (tulis
-    // variabel, lanjut) — tidak ada jump/autoDialogue seperti choice biasa.
-    function _handleTextInputSubmitted(value) {
-        const state = engineCore.getState();
-        const originalLine = state.currentVNScript[state.currentVNIndex];
-        if (!originalLine || !originalLine.variable) {
-            engineCore.incrementIndex();
-            return;
-        }
-        let finalValue = (typeof value === 'string') ? value.trim() : '';
-        if (!finalValue && originalLine.defaultValue !== undefined) {
-            finalValue = originalLine.defaultValue;
-        }
-        // Jaring pengaman: hormati maxLength juga di main process (klien seharusnya
-        // sudah membatasi, tapi jangan percaya input renderer begitu saja).
-        if (typeof finalValue === 'string' && typeof originalLine.maxLength === 'number' && originalLine.maxLength > 0) {
-            finalValue = finalValue.slice(0, originalLine.maxLength);
-        }
-        if (!state.currentVNState.variables) state.currentVNState.variables = {};
-        engineCore.applySetVar(state.currentVNState.variables, originalLine.variable, '=', finalValue);
-        engineCore.incrementIndex();
-    }
-
-    ipcMain.on('vn-engine:text-input-submitted', (event, { value } = {}) => {
-        // Batas rollback: submit input teks = keputusan (setara choice dijawab).
-        engineCore.clearRollbackHistory('input teks disubmit');
-        _handleTextInputSubmitted(value);
-        engineCore.processAndSendVNUpdate();
-    });
+    ipcMain.on('vn-engine:text-input-submitted', _heldContinuation('text-input-submitted', (event, { value } = {}, envelope) => {
+        if (!_allowContinuation(event, envelope, 'text-input-submitted')) return;
+        continuation.submitText(value);
+    }));
 
     ipcMain.on('vn-engine:preview-label-text-input-submitted', (event, { value } = {}) => {
-        _handleTextInputSubmitted(value);
+        continuation.applyTextInput(value);
         previewManager.getProcessPreviewLabelUpdate()();
     });
 
@@ -563,11 +686,217 @@ function registerHandlers(deps) {
         return engineCore.getState().vnDialogueHistory;
     });
 
+    // Persetujuan untuk memuat ulang dokumen engine-shim (Ulangi Chapter, Coba Lagi).
+    // Persetujuan saat chapter dibuka tidak dipakai lagi: dokumen baru adalah pemuatan
+    // kode proyek yang baru. Yang dimuat ulang harus berkas yang SEKARANG dipilih
+    // resolver untuk chapter itu; kalau resolver sudah menunjuk berkas lain, reload
+    // ditolak tanpa bertanya. `isStillOwned` diikat pemanggil sebelum dialog.
+    // Hasil true = izin sudah dipakai untuk reload ini.
+    //
+    // Cuma dokumen di jendela game. Jendela preview yang memuat berkas chapter tetap
+    // memuat ulang tanpa bertanya: preview di luar VN-06 D2 dan memang belum terisolasi.
+    const isLegacyGameDocument = (sender) => {
+        const win = getMainWindow();
+        return !!win && win.webContents === sender && _isLegacyDocument(sender);
+    };
+    const askLegacyReload = async (sender, storyTitle, chapter, isStillOwned, label) => {
+        const source = engineCore.resolveChapterPlayerSource(storyTitle, chapter);
+        if (!legacyTrust.isLegacySource(source) || !legacyTrust.samePath(source.filePath, legacyTrust.documentPath(sender))) {
+            console.warn(`[Security] ${label} ditolak: dokumen ini bukan lagi player ${storyTitle} / ${chapter}.`);
+            return false;
+        }
+        const latestNavigation = legacyTrust.beginNavigation();
+        const owner = _senderDocumentOwner(sender);
+        const decision = await legacyTrust.requestTrust({
+            dialog, window: getMainWindow(), storyTitle, chapter, source,
+            isIntentCurrent: () => latestNavigation() && owner() && isStillOwned(),
+            resolveSource: () => engineCore.resolveChapterPlayerSource(storyTitle, chapter)
+        });
+        return decision.outcome === 'proceed' && legacyTrust.consumeGrant(decision.grant, storyTitle, chapter, source);
+    };
+
     // ---- Replay Chapter ----
-    ipcMain.on('vn-engine:replay-chapter', () => {
+    // Tanpa state extension (chapter tanpa extension, extension tanpa state, custom
+    // player) perilakunya tetap: state engine direset dan baris pertama dikirim ke
+    // dokumen yang sama.
+    //
+    // Dengan state extension (VN-06 B) dokumen yang sama tidak cukup: instance
+    // extension tetap hidup dengan state putaran sebelumnya, dan save sesudah replay
+    // menulis skor lama pada indeks 0. Dokumennya dimuat ulang seperti Coba Lagi
+    // (lifecycle A, instance bersih, tanpa registry/listener ganda), lalu context
+    // chapter yang sama dikirim TANPA blok extensionState: putaran baru mulai dari
+    // `initial` tiap namespace, bukan dari save yang kebetulan tercatat pada context itu.
+    // Ready, dan baris pertama, baru datang sesudah pemulihan initial selesai di dokumen
+    // baru. Reset engine tetap terjadi saat permintaan diterima, seperti sebelumnya;
+    // potret yang sedang menunggu ikut gugur bersama kelanjutan yang ditahannya.
+    //
+    // Pengecualiannya engine-shim (VN-06 D2): memuat ulang dokumennya menjalankan kode
+    // proyek lagi, jadi pemain ditanya dulu dan reset baru terjadi sesudah disetujui.
+    // Batal atau jawaban basi membiarkan sesi dan dokumen apa adanya.
+    const _pendingReplayReload = new Set();
+    ipcMain.on('vn-engine:replay-chapter', (event) => {
+        if (_isolatedSessionRefuses('vn-engine:replay-chapter')) return;
         console.log('[VN Engine] Mengulang chapter...');
+        const sender = event && event.sender;
+        const { currentStoryTitle, currentChapter } = engineCore.getState();
+        const usable = !!sender && typeof sender.reload === 'function' &&
+            !(typeof sender.isDestroyed === 'function' && sender.isDestroyed());
+        const record = usable ? engineCore.chapterContextForDocument(sender) : null;
+        const reboot = !!record && record.context.storyTitle === currentStoryTitle &&
+            record.context.chapter === currentChapter && engineCore.extensionStateSnapshot.needsSnapshot(sender);
+        if (reboot && (_replacedDocuments.has(sender.id) || _pendingReplayReload.has(sender.id))) {
+            console.log('[VN Engine] Ulangi Chapter untuk jendela ini sedang berjalan; permintaan berikutnya diabaikan.');
+            return;
+        }
+        if (reboot && !previewManager.isEmbeddedPlaythroughSender(sender) && isLegacyGameDocument(sender)) {
+            const session = engineCore.sessionMarker();
+            _pendingReplayReload.add(sender.id);
+            askLegacyReload(sender, currentStoryTitle, currentChapter,
+                () => engineCore.sessionMarker() === session && engineCore.chapterContextForDocument(sender) === record,
+                'Ulangi Chapter')
+                .then((granted) => {
+                    _pendingReplayReload.delete(sender.id);
+                    if (!granted) return;
+                    engineCore.resetState();
+                    reloadPlayer();
+                }, (error) => {
+                    _pendingReplayReload.delete(sender.id);
+                    console.error('[VN Engine] Persetujuan Ulangi Chapter gagal:', error);
+                });
+            return;
+        }
         engineCore.resetState();
-        engineCore.processAndSendVNUpdate();
+        if (!reboot) {
+            engineCore.processAndSendVNUpdate();
+            return;
+        }
+
+        // Preview Live: editor memulai playthrough baru sendiri tiap webview selesai
+        // dimuat (sama dengan Coba Lagi), jadi main cuma memuat ulang permukaannya.
+        if (previewManager.isEmbeddedPlaythroughSender(sender)) {
+            console.log('[VN Engine] Ulangi Chapter dengan state extension: memuat ulang permukaan preview Live.');
+            _pendingReplayReload.add(sender.id);
+            sender.once('did-finish-load', () => { _pendingReplayReload.delete(sender.id); });
+            sender.reload();
+            return;
+        }
+        reloadPlayer();
+
+        function reloadPlayer() {
+            const context = Object.assign({}, record.context);
+            delete context.extensionState;
+            const binding = {
+                url: sender.getURL(),
+                sessionId: previewManager.currentSessionId(),
+                session: engineCore.sessionMarker()
+            };
+            _replacedDocuments.add(sender.id);
+            sender.once('did-finish-load', () => {
+                _replacedDocuments.delete(sender.id);
+                if (sender.isDestroyed()) return;
+                const sameSession = sender.getURL() === binding.url &&
+                    previewManager.currentSessionId() === binding.sessionId &&
+                    engineCore.sessionMarker() === binding.session;
+                if (!sameSession) {
+                    console.warn('[VN Engine] Ulangi Chapter dibatalkan: sesi sudah berganti selagi dokumen baru dimuat.');
+                    return;
+                }
+                engineCore.sendChapterContext(sender, context, record.prelude);
+            });
+            console.log(`[VN Engine] Ulangi Chapter dengan state extension: memuat ulang player untuk ${context.storyTitle} / ${context.chapter}.`);
+            sender.reload();
+        }
+    });
+
+    // ---- Coba Lagi boot extension: dokumen player baru, context yang sama ----
+    //
+    // Player meminta ini dari layar "Extension cerita gagal disiapkan". Memuat
+    // ulang berkas extension di dokumen yang sama tidak cukup: `let`/`const`/`class`
+    // top-level dari percobaan yang gagal masih ada di realm itu. Dokumennya yang
+    // dimuat ulang, lalu context yang SAMA dikirim lagi seperti jalur play-chapter
+    // mengirimnya sesudah did-finish-load. State naskah tidak disentuh sama sekali:
+    // ready belum pernah terkirim untuk boot yang gagal, jadi posisi di sini masih
+    // posisi yang dituju (awal chapter, atau entri hasil muat save).
+    //
+    // Yang dikirim ulang adalah catatan main sendiri untuk pengirim itu
+    // (core.sentChapterContextFor), bukan context yang disebut renderer. Renderer
+    // cuma menyebut chapter mana yang gagal, dan sebutan itu harus cocok dengan
+    // catatannya. Pengirim yang tidak pernah menerima context dari main, atau yang
+    // catatannya milik sesi yang sudah lewat, ditolak tanpa memuat ulang apa pun.
+    //
+    // Ikatan itu diperiksa lagi saat dokumen baru selesai dimuat. Kalau sesinya
+    // berganti di antaranya (chapter lain dimulai, chapter yang sama dimulai ulang,
+    // preview mengambil alih, jendelanya pindah halaman), context lama tidak dikirim:
+    // yang memulai sesi baru mengirim context miliknya sendiri.
+    const _pendingBootRetry = new Set();
+    ipcMain.handle('vn-engine:retry-boot', (event, { context } = {}) => {
+        const sender = event && event.sender;
+        if (!sender || typeof sender.reload !== 'function' || sender.isDestroyed()) {
+            return { ok: false, reason: 'jendela player tidak tersedia.' };
+        }
+        if (!_allowContinuation(event, undefined, 'retry-boot')) {
+            return { ok: false, reason: 'jendela ini bukan pemilik sesi yang sedang berjalan.' };
+        }
+        const record = engineCore.sentChapterContextFor(sender);
+        if (!record || !context || typeof context !== 'object' ||
+            context.storyTitle !== record.context.storyTitle || context.chapter !== record.context.chapter) {
+            return { ok: false, reason: 'chapter yang gagal sudah bukan chapter yang sedang berjalan.' };
+        }
+        if (_pendingBootRetry.has(sender.id)) return { ok: true };
+
+        // Preview Live memulai playthrough baru sendiri tiap kali webview-nya selesai
+        // dimuat. Context dari sini akan menjadi context kedua untuk dokumen yang sama.
+        if (previewManager.isEmbeddedPlaythroughSender(sender)) {
+            console.log('[VN Engine] Coba Lagi boot: memuat ulang permukaan preview Live.');
+            _pendingBootRetry.add(sender.id);
+            sender.once('did-finish-load', () => { _pendingBootRetry.delete(sender.id); });
+            sender.reload();
+            return { ok: true };
+        }
+
+        const binding = {
+            url: sender.getURL(),
+            sessionId: previewManager.currentSessionId(),
+            index: engineCore.getState().currentVNIndex,
+            record
+        };
+        // engine-shim: dokumen baru = kode proyek dijalankan lagi (VN-06 D2).
+        if (isLegacyGameDocument(sender)) {
+            _pendingBootRetry.add(sender.id);
+            const stillOwned = () => previewManager.currentSessionId() === binding.sessionId &&
+                engineCore.sentChapterContextFor(sender) === binding.record &&
+                engineCore.getState().currentVNIndex === binding.index;
+            return askLegacyReload(sender, record.context.storyTitle, record.context.chapter, stillOwned, 'Coba Lagi')
+                .then((granted) => {
+                    _pendingBootRetry.delete(sender.id);
+                    return granted ? reloadPlayer() : { ok: false, reason: 'kode proyek novel tidak dijalankan ulang.' };
+                }, (error) => {
+                    _pendingBootRetry.delete(sender.id);
+                    console.error('[VN Engine] Persetujuan Coba Lagi gagal:', error);
+                    return { ok: false, reason: 'persetujuan kode proyek gagal ditanyakan.' };
+                });
+        }
+        return reloadPlayer();
+
+        function reloadPlayer() {
+            _pendingBootRetry.add(sender.id);
+            sender.once('did-finish-load', () => {
+                _pendingBootRetry.delete(sender.id);
+                if (sender.isDestroyed()) return;
+                const sameSession = sender.getURL() === binding.url &&
+                    previewManager.currentSessionId() === binding.sessionId &&
+                    engineCore.sentChapterContextFor(sender) === binding.record &&
+                    engineCore.getState().currentVNIndex === binding.index;
+                if (!sameSession) {
+                    console.warn('[VN Engine] Coba Lagi boot dibatalkan: sesi sudah berganti selagi dokumen baru dimuat.');
+                    return;
+                }
+                engineCore.sendChapterContext(sender, binding.record.context, binding.record.prelude);
+            });
+            console.log(`[VN Engine] Coba Lagi boot: memuat ulang player untuk ${record.context.storyTitle} / ${record.context.chapter}.`);
+            sender.reload();
+            return { ok: true };
+        }
     });
 
     // ---- Get Next Chapter ----
@@ -576,25 +905,35 @@ function registerHandlers(deps) {
     });
 
     // ---- Transition selesai (dari label dengan background) ----
-    ipcMain.on('vn-engine:transition-done', () => {
-        engineCore.incrementIndex();
-        engineCore.processAndSendVNUpdate();
+    ipcMain.on('vn-engine:transition-done', _heldContinuation('transition-done', (event, envelope) => {
+        if (!_allowContinuation(event, envelope, 'transition-done')) return;
+        continuation.transitionDone();
+    }));
+
+    // ---- Jawaban potret state extension dari player (VN-06 B) ----
+    // Pengirim, frame, sesi, dan generasinya dinilai extension-state-snapshot.js;
+    // jawaban yang tidak cocok dengan permintaan mana pun diabaikan di sana.
+    ipcMain.on('vn-engine:extension-state-reply', (event, reply) => {
+        engineCore.extensionStateSnapshot.handleReply(event, reply);
     });
 
     // ---- Kembali ke Hub (dari player, setelah chapter selesai) ----
-    ipcMain.on('vn-engine:return-to-hub', (event, { storyTitle }) => {
+    const returnToHub = (storyTitle) => {
         // Blokir return-to-hub saat chapter preview aktif
         if (previewManager.isInChapterPreviewMode()) {
             console.log('[IPC] return-to-hub diblokir: sedang dalam chapter preview mode.');
-            return;
+            return false;
         }
         // Snapshot variabel sesi terakhir → story-vars.json (dibaca hub via
         // VNHub.getStoryVars()) sebelum window berpindah ke hub.
         engineCore.persistStoryVars('return-to-hub');
         const mainWindow = getMainWindow();
-        if (mainWindow) {
-            returnToNovelHub(storyTitle, mainWindow);
-        }
+        if (!mainWindow) return false;
+        returnToNovelHub(storyTitle, mainWindow);
+        return true;
+    };
+    ipcMain.on('vn-engine:return-to-hub', (event, { storyTitle }) => {
+        returnToHub(storyTitle);
     });
 
     // ---- Buka Hub Novel (dari vnManager, saat play novel) ----
@@ -630,20 +969,23 @@ function registerHandlers(deps) {
     });
 
     // ---- Keluar dari Hub, kembali ke VN Manager (daftar novel) ----
-    ipcMain.on('vn-engine:exit-to-manager', (event) => {
+    const exitToManager = () => {
         const mainWindow = getMainWindow();
-        if (mainWindow) {
-            // Kembalikan ukuran window ke keadaan sebelum novel memintanya.
-            // TANPA ini, panel Options — yang membaca ukuran window yang SEDANG
-            // BERLAKU — akan menampilkan ukuran pilihan novel, dan tombol Apply
-            // menjadikannya preferensi tersimpan pemain. Itu mencuri setting
-            // orang tanpa satu pun dialog.
-            hostViewport.pulihkan(mainWindow);
-            _lastPlayed = null; // jangan bocorkan sinyal return ke hub novel berikutnya
-            const vnManagerPath = path.join(path.dirname(__dirname), 'aset', 'game', 'vnManager.html');
-            mainWindow.loadFile(vnManagerPath);
-            console.log('[VN Engine] Kembali ke VN Manager dari hub.');
-        }
+        if (!mainWindow) return false;
+        // Kembalikan ukuran window ke keadaan sebelum novel memintanya.
+        // TANPA ini, panel Options (yang membaca ukuran window yang SEDANG
+        // BERLAKU) akan menampilkan ukuran pilihan novel, dan tombol Apply
+        // menjadikannya preferensi tersimpan pemain. Itu mencuri setting
+        // orang tanpa satu pun dialog.
+        hostViewport.pulihkan(mainWindow);
+        _lastPlayed = null; // jangan bocorkan sinyal return ke hub novel berikutnya
+        const vnManagerPath = path.join(path.dirname(__dirname), 'aset', 'game', 'vnManager.html');
+        mainWindow.loadFile(vnManagerPath);
+        console.log('[VN Engine] Kembali ke VN Manager dari hub.');
+        return true;
+    };
+    ipcMain.on('vn-engine:exit-to-manager', () => {
+        exitToManager();
     });
 
     // ---- Open in external editor / folder ----
@@ -769,10 +1111,14 @@ function registerHandlers(deps) {
     });
 
     // ---- Preview Hub / Player ----
+    // `success` di sini berarti jendela preview terbuka, bukan hub lokal tersimpan.
+    // Materialisasi yang ditahan lock jatuh ke renderer global baca-saja (lihat
+    // openHubPreview).
     ipcMain.handle('vn-engine:preview-hub', async (event, { novelTitle, hubConfig, metaData }) => {
         try {
             const safeTitle = sanitizePathComponent(novelTitle);
-            previewManager.openHubPreview(safeTitle, hubConfig, visualNovelsDirectory, metaData);
+            previewManager.openHubPreview(safeTitle, hubConfig, visualNovelsDirectory, metaData,
+                { writeScope: _localHubScope });
             return { success: true };
         } catch (err) {
             return { success: false, message: err.message };
@@ -854,12 +1200,33 @@ function registerHandlers(deps) {
         } catch (e) { /* abaikan */ }
         return out;
     });
+
+    // Pintu yang sama untuk host player terisolasi (VN-06 C2): operasi bernama di
+    // sana memanggil fungsi ini langsung, bukan meneruskan amplop ke kanal lama.
+    return Object.freeze({
+        playChapter: playChapterCanonical,
+        playNextChapter,
+        returnToHub,
+        exitToManager,
+        networkAllowedWithoutPrompt
+    });
 }
 
 // Helper — mulai play chapter (setelah security check)
-function startPlayChapter(storyTitle, chapter, allowInternet, deps) {
+// Chapter engine-shim/custom butuh izin persetujuan kode proyek di `opsi.legacyTrust`
+// (VN-06 D2). Diperiksa di sini SEBELUM izin internet, RPC, dan state disentuh;
+// core memeriksanya lagi dan memakainya. Mengembalikan false bila ditolak.
+function startPlayChapter(storyTitle, chapter, allowInternet, deps, opsi = {}) {
     const { getMainWindow, updateRpcActivity, visualNovelsDirectory } = deps;
     const mainWindow = getMainWindow();
+
+    const playerSource = engineCore.resolveChapterPlayerSource(storyTitle, chapter);
+    if (legacyTrust.isLegacySource(playerSource) &&
+        !legacyTrust.grantCovers(opsi.legacyTrust, storyTitle, chapter, playerSource)) {
+        console.warn(`[Security] ${storyTitle} / ${chapter} tidak dimulai: ${playerSource.kind} butuh persetujuan ` +
+            'kode proyek yang cocok dengan chapter dan berkas player ini.');
+        return false;
+    }
 
     // Store permission
     const novelKey = `${storyTitle}::${chapter}`;
@@ -889,7 +1256,7 @@ function startPlayChapter(storyTitle, chapter, allowInternet, deps) {
     _lastPlayed = { storyTitle, chapter };
 
     // Masuk ke proses play
-    engineCore.proceedToPlayChapter(storyTitle, chapter, allowInternet);
+    return engineCore.proceedToPlayChapter(storyTitle, chapter, allowInternet, opsi) !== false;
 }
 
 // Helper — kembali ke novel hub.
@@ -922,14 +1289,21 @@ function returnToNovelHub(storyTitle, mainWindow) {
         }
     }
 
-    const novelPath = path.join(path.dirname(__dirname), 'aset', 'game', 'visual_novels', storyTitle);
+    // Akar perakitan, akar yang sama dengan lock materialisasi di bawah. Di produk ini
+    // folder aplikasi yang sama persis; path yang dirakit ulang dari __dirname akan
+    // ditolak scope sebagai luar akar begitu perakitnya memakai akar lain.
+    const novelPath = path.join(_visualNovelsDir, storyTitle);
     const metaPath = path.join(novelPath, 'novel-meta.json');
     const newHubPath = path.join(path.dirname(__dirname), 'aset', 'game', 'hub-templates', '_global', 'novel-hub.html');
     const hubConfigData = readHubConfig(novelPath);
 
     // Materialisasi hub lokal bila novel generated lama belum punya hub.html/index.html.
+    // Ditahan = tidak ada yang ditulis. Resolver di bawah lalu jatuh ke renderer global
+    // yang baca-saja, dan materialisasinya dicoba lagi saat hub dibuka berikutnya.
     try {
-        hubScaffolder.ensureLocalHub(novelPath, hubConfigData, { title: storyTitle });
+        const local = hubScaffolder.ensureLocalHub(novelPath, hubConfigData,
+            { title: storyTitle, scope: _localHubScope });
+        if (local && local.refusal) console.warn('[VN Engine] ' + local.refusal.message);
     } catch (err) {
         console.error('[VN Engine] ensureLocalHub gagal (lanjut pakai fallback):', err);
     }

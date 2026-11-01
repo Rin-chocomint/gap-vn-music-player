@@ -6,12 +6,18 @@
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { normalizeScript, validateNovelMeta } = require('./schema-validator');
+const { normalizeScript, validateScript, validateNovelMeta } = require('./schema-validator');
+// Kesejajaran terjemahan pindah ke translation-parity.js supaya pemakai kedua
+// (planner identitas) bisa memanggilnya tanpa memuat seluruh berkas ini. Tetap
+// diekspor dari sini karena handler dan test lama memanggilnya lewat novel-crud.
+const { lintScriptParity, lintTranslationFields } = require('./translation-parity');
 const { HUB_CONFIG_DEFAULTS } = require('./config-defaults');
 const hubScaffolder = require('./hub-scaffolder');
 const hubTemplates = require('./hub-templates');
-const { isPathSafe, validatePathComponent, resolvePathWithinRoot } = require('./path-utils');
+const { isPathSafe, validatePathComponent, resolvePathWithinRoot, resolveNovelChapterPath } = require('./path-utils');
 const { atomicWriteFileSync } = require('./atomic-writer');
+const { createNovelWriteScope } = require('./novel-write-scope');
+const { tokenOfWritten, chapterMetaOf } = require('./editor-document-session');
 const targetViewport = require('./target-viewport');
 const novelRpc = require('./novel-rpc');
 const { isEngineShim, resolvePlayerSource } = require('./player-source-resolver');
@@ -32,8 +38,12 @@ function readNovelMeta(metaPath) {
     return JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
 }
 
+// Mengembalikan isi yang ditulis: revisi baseline sesudah simpan dihitung dari situ,
+// bukan dari pembacaan ulang yang bisa saja sudah memuat tulisan penulis lain.
 function writeNovelMeta(metaPath, metaData) {
-    atomicWriteFileSync(metaPath, JSON.stringify(metaData, null, 2), { encoding: 'utf8' });
+    const content = JSON.stringify(metaData, null, 2);
+    atomicWriteFileSync(metaPath, content, { encoding: 'utf8' });
+    return content;
 }
 
 function ensureEditorState(metaData) {
@@ -232,8 +242,45 @@ function getProfileMediaWithFallback(novelPath, metaData) {
  * @param {function} deps.getMainWindow - Getter mainWindow
  */
 function registerHandlers(deps) {
-    const { ipcMain, visualNovelsDirectory, appDir, getMainWindow } = deps;
+    const { ipcMain, visualNovelsDirectory, appDir, getMainWindow, chapterCoordinator, editorSessions } = deps;
     const pendingNewNovelOnboardingIds = new Set();
+
+    // Koordinator chapter WAJIB dirakit di luar sini, dan sengaja tidak punya
+    // nilai bawaan. Membuat koordinator sendiri di modul ini akan terasa aman
+    // (semua test hijau, aplikasi jalan) sambil diam-diam membatalkan gunanya:
+    // dua Set yang berbeda tidak pernah menahan satu sama lain, jadi writer di
+    // sini dan executor rename akan sama-sama merasa memegang chapter yang sama.
+    // Dependency yang belum terpasang harus berbunyi di perakitan, bukan berubah
+    // menjadi penjaga yang lewat begitu saja.
+    if (!chapterCoordinator || typeof chapterCoordinator.chapterKey !== 'function'
+        || typeof chapterCoordinator.acquire !== 'function'
+        || typeof chapterCoordinator.pendingFor !== 'function') {
+        throw new Error('novel-crud.registerHandlers: chapterCoordinator wajib dioper perakitan ' +
+            'engine (lihat vn-engine/chapter-services.js).');
+    }
+
+    // Simpan Profil dan Struktur Chapter menulis ulang dokumen dari isi formulir
+    // renderer, jadi keduanya wajib menyebut baseline yang diterbitkan sesi dokumen
+    // editor (VN-07 C3G). Tanpa sesinya handler tidak dipasang sama sekali: writer yang
+    // diam-diam menerima simpan tanpa baseline adalah persis celah yang ditutup di sini.
+    if (!editorSessions || ['readDocuments', 'issue', 'verify', 'check', 'renew', 'invalidate']
+        .some(name => typeof editorSessions[name] !== 'function')) {
+        throw new Error('novel-crud.registerHandlers: editorSessions wajib dioper perakitan engine ' +
+            '(lihat vn-engine/editor-document-session.js).');
+    }
+
+    // Writer tingkat novel (metadata, manifest, struktur novel/chapter; VN-07 C3B, dan
+    // berkas berkode/CSS/template player; C3C) memakai koordinator yang sama lewat
+    // cakupan novel. Koordinator bentuk lama tanpa API novel juga ditolak di sini, bukan
+    // dibiarkan jadi writer tanpa penahan.
+    //
+    // Polanya di semua handler di bawah: hold() sebelum mutasi pertama, lease dilepas
+    // di `finally` handler itu sendiri, sesudah jalur rollback di `catch` selesai.
+    const novelScope = createNovelWriteScope({
+        coordinator: chapterCoordinator,
+        visualNovelsRoot: visualNovelsDirectory,
+        owner: 'novel-crud.registerHandlers'
+    });
 
     // Title dari renderer selalu diperlakukan sebagai SATU nama folder. Helper
     // ini menjadi jalur canonical untuk CRUD novel/chapter sehingga path absolut,
@@ -252,6 +299,123 @@ function registerHandlers(deps) {
         const safeTitle = validatePathComponent(novelTitle, 'Nama novel');
         const safeChapter = validatePathComponent(chapterName, 'Nama chapter');
         return resolvePathWithinRoot(visualNovelsDirectory, safeTitle, safeChapter);
+    }
+
+    // Identitas chapter yang dipakai UI boleh berbentuk `SideStories/<nama>`, dan
+    // itu bentuk canonical-nya, bukan kelonggaran. validatePathComponent() menolak
+    // slash apa pun, jadi endpoint baca/simpan naskah dan terjemahan memantulkan
+    // side story sebagai "nama chapter tidak valid" padahal path-utils sudah lama
+    // punya resolver yang mengerti bentuk itu.
+    //
+    // Traversal tetap tertutup rapat: resolvernya hanya mengenali SATU bentuk
+    // bertingkat, tiap komponennya masih lewat validatePathComponent(), dan
+    // hasilnya masih diuji terhadap root. Jangan menggantinya dengan menerima
+    // path bebas; itu membuka persis lubang yang guard ini tutup.
+    //
+    // resolveChapterPath() di atas sengaja DIBIARKAN satu komponen: ia dipakai
+    // jalur buat/ganti nama/hapus chapter, yang punya pertanyaan sendiri tentang
+    // apakah side story boleh diperlakukan seperti chapter biasa.
+    function resolveChapterDir(storyTitle, chapterName) {
+        const { chapterDir } = resolveNovelChapterPath(visualNovelsDirectory, storyTitle, chapterName);
+        if (!chapterDir) {
+            const error = new Error('Nama chapter tidak valid.');
+            error.code = 'INVALID_PATH_COMPONENT';
+            throw error;
+        }
+        return chapterDir;
+    }
+
+    function resolveChapterFile(storyTitle, chapterName, fileName) {
+        return resolvePathWithinRoot(resolveChapterDir(storyTitle, chapterName), fileName);
+    }
+
+    // Pembaca tidak boleh menyajikan dokumen yang mungkin berhenti di tengah
+    // transaksi. Writer sudah punya gerbang yang lebih lengkap di
+    // `_dalamKepemilikanChapter`; pembacaan cukup bertanya ke koordinator yang
+    // SAMA, tanpa membuat kunci atau discovery kedua.
+    function _chapterReadable(storyTitle, chapterName) {
+        const chapterDir = resolveChapterDir(storyTitle, chapterName);
+        const pending = chapterCoordinator.pendingFor(chapterCoordinator.chapterKey(chapterDir));
+        if (pending.ok && pending.blocking.length === 0) return null;
+        const ids = pending.blocking.map(item => item.transactionId).filter(Boolean);
+        return {
+            success: false,
+            message: pending.ok
+                ? 'Chapter belum dapat dibaca normal karena masih menunggu pemulihan transaksi' +
+                    (ids.length ? ' (' + ids.join(', ') + ').' : '.')
+                : 'Chapter belum dapat dibaca normal karena keadaan transaksi belum dapat dipastikan.',
+            issues: (pending.issues || []).concat([{ severity: 'error',
+                code: pending.ok ? 'CHAPTER_MENUNGGU_RECOVERY' : 'ARTEFAK_TIDAK_DAPAT_DIPERIKSA',
+                message: 'Pembacaan ditahan sampai transaksi chapter dapat diselesaikan atau diperiksa.' }])
+        };
+    }
+
+    function _novelHasPendingChapter(novelTitle) {
+        const novelPath = resolveNovelPath(novelTitle);
+        const queue = [novelPath];
+        while (queue.length > 0) {
+            const current = queue.shift();
+            let entries;
+            try { entries = fs.readdirSync(current, { withFileTypes: true }); }
+            catch (error) {
+                return { success: false, message: 'Keadaan chapter novel tidak dapat diperiksa: ' + error.message };
+            }
+            for (const entry of entries) {
+                if (!entry.isDirectory() || entry.name === 'saves') continue;
+                const candidate = path.join(current, entry.name);
+                queue.push(candidate);
+                if (!fs.existsSync(path.join(candidate, 'script.json'))) continue;
+                const pending = chapterCoordinator.pendingFor(chapterCoordinator.chapterKey(candidate));
+                if (!pending.ok || pending.blocking.length > 0) {
+                    return {
+                        success: false,
+                        message: pending.ok
+                            ? 'Novel tidak dapat diubah karena chapter "' + entry.name +
+                                '" masih menunggu pemulihan transaksi rename.'
+                            : 'Novel tidak dapat diubah karena keadaan transaksi chapter belum dapat dipastikan.',
+                        issues: pending.issues || []
+                    };
+                }
+            }
+        }
+        return null;
+    }
+
+    // ---- Gerbang baseline Profil dan Struktur Chapter (VN-07 C3G) ----
+    // Urutannya: lease koordinator, baseline milik sesi frame pengirim, lalu revisi
+    // dokumen dibandingkan dengan disk SEBELUM write pertama. Membandingkan sebelum
+    // lease membuka jendela tempat transaksi lain menulis di antaranya. Isi yang
+    // dipakai writer berasal dari pembacaan yang sama dengan revisinya; dokumen rusak
+    // atau tidak terbaca ditolak, bukan "dimulai dari kosong".
+    function _openDomainWrite(event, baseline, domain, novelPath, names, prefix) {
+        const held = novelScope.hold(prefix, { novels: [novelPath] });
+        if (held.refusal) return held;
+        const verified = editorSessions.verify(event, baseline, domain, novelPath, prefix);
+        if (verified.refusal) {
+            held.lease.release();
+            return verified;
+        }
+        const docs = editorSessions.readDocuments(novelPath, domain);
+        const refusal = editorSessions.check(verified.entry, docs, names, prefix);
+        if (refusal) {
+            held.lease.release();
+            return { refusal };
+        }
+        return { lease: held.lease, entry: verified.entry, session: verified.session, docs };
+    }
+
+    function _openProfileWrite(event, baseline, novelPath, prefix) {
+        const opened = _openDomainWrite(event, baseline, 'profile', novelPath, ['novel-meta.json'], prefix);
+        if (opened.refusal) return opened;
+        const meta = opened.docs['novel-meta.json'];
+        return Object.assign(opened, { metaData: meta.state === 'ok' ? meta.value : {} });
+    }
+
+    // Field jawaban pembaca yang diminta editor menerbitkan baseline.
+    function _baselineFields(issued, field) {
+        if (!issued) return {};
+        if (issued.baseline) return { [field]: issued.baseline };
+        return { [field]: null, baselineIssue: issued.issue };
     }
 
     // ---- Daftar story (visual novels) ----
@@ -338,6 +502,7 @@ function registerHandlers(deps) {
 
     // ---- Buat novel baru ----
     ipcMain.handle('create-new-novel', async (event, novelData) => {
+        let lease = null;
         try {
             const { title, storyDesc, cover } = novelData || {};
             const safeTitle = validatePathComponent(title, 'Nama novel');
@@ -345,6 +510,10 @@ function registerHandlers(deps) {
             const coverBuffer = Buffer.from(coverArrayBuffer);
             const newNovelPath = resolveNovelPath(safeTitle);
             const novelId = createNovelInstanceId();
+
+            const held = novelScope.hold('Novel tidak dibuat', { novels: [newNovelPath] });
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
 
             if (fs.existsSync(newNovelPath)) {
                 return { success: false, message: 'Novel dengan judul ini sudah ada.' };
@@ -460,28 +629,26 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[NovelCRUD] Gagal membuat novel baru:', error);
             return { success: false, message: `Gagal membuat novel: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Update profil novel canonical (metadata + cover + video promosi) ----
     ipcMain.handle('update-novel-details', async (event, data) => {
+        let lease = null;
         try {
             const {
                 novelTitle, storyDesc, description, genre, author, illustrator, vnMapper,
                 version, cover, coverFile, promotionalVideo, backgroundVideo, viewport,
-                rpcLargeImage, rpcPrivate
+                rpcLargeImage, rpcPrivate, baseline
             } = data || {};
             const novelPath = resolveNovelPath(novelTitle);
             const metaPath = resolveNovelFile(novelTitle, 'novel-meta.json');
-            let metaData = {};
-
-            if (fs.existsSync(metaPath)) {
-                try {
-                    metaData = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-                } catch (e) {
-                    console.error(`[NovelCRUD] Gagal parse novel-meta.json untuk ${novelTitle}:`, e);
-                }
-            }
+            const opened = _openProfileWrite(event, baseline, novelPath, 'Profil novel tidak disimpan');
+            if (opened.refusal) return opened.refusal;
+            lease = opened.lease;
+            let metaData = opened.metaData;
 
             const promotionalVideoFile = promotionalVideo && promotionalVideo.buffer
                 ? promotionalVideo
@@ -559,7 +726,9 @@ function registerHandlers(deps) {
             }
             if (!metaData.cover) metaData.cover = findLegacyCover(novelPath);
 
-            writeNovelMeta(metaPath, metaData);
+            const written = writeNovelMeta(metaPath, metaData);
+            const profileBaseline = editorSessions.renew(opened.session, opened.entry,
+                { 'novel-meta.json': tokenOfWritten('novel-meta.json', written) });
 
             // Sesudah meta ditulis (jadi tidak lagi menyebut cover lama), sapu berkas
             // cover yatim akibat pergantian format. Hanya saat cover memang diunggah.
@@ -574,17 +743,27 @@ function registerHandlers(deps) {
                 }
             }
 
-            return { success: true, message };
+            return { success: true, message, profileBaseline };
         } catch (error) {
             console.error(`[NovelCRUD] Gagal memperbarui detail novel: ${error}`);
             return { success: false, message: `Terjadi kesalahan: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Hapus folder novel ----
     ipcMain.handle('delete-novel-folder', async (event, novelTitle) => {
+        let lease = null;
         try {
             const novelPath = resolveNovelPath(novelTitle);
+            const held = novelScope.hold('Folder novel tidak dihapus', { novels: [novelPath] });
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            // Penahan lama tetap: ia juga melihat chapter junction yang tidak tercakup
+            // pendingForNovel novel ini.
+            const blocked = _novelHasPendingChapter(novelTitle);
+            if (blocked) return blocked;
             if (fs.existsSync(novelPath)) {
                 fs.rmSync(novelPath, { recursive: true, force: true });
                 console.log(`[NovelCRUD] Folder novel '${novelTitle}' dihapus karena pembatalan.`);
@@ -594,6 +773,8 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error(`[NovelCRUD] Gagal menghapus folder novel '${novelTitle}':`, error);
             return { success: false, message: `Gagal menghapus folder: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -661,12 +842,19 @@ function registerHandlers(deps) {
     // Consumes the one-time create flow token before the renderer displays the bar.
     // This prevents onboarding from reappearing if the user closes the editor immediately.
     ipcMain.handle('consume-new-novel-onboarding', async (event, { novelTitle, expectedNovelId } = {}) => {
+        let lease = null;
         try {
             if (!novelTitle) {
                 return { success: false, shouldShow: false, message: 'Judul novel kosong.' };
             }
 
             const metaPath = resolveNovelFile(novelTitle, 'novel-meta.json');
+            // Baca-ubah-tulis meta, jadi lease diambil sebelum membacanya. Tiket sesi
+            // tidak dikonsumsi kalau ditolak, sehingga permintaan berikutnya masih bisa.
+            const held = novelScope.hold('Status onboarding tidak disimpan',
+                { novels: [resolveNovelPath(novelTitle)] });
+            if (held.refusal) return Object.assign({ shouldShow: false }, held.refusal);
+            lease = held.lease;
             const metaData = readNovelMeta(metaPath);
             const onboarding = metaData.editorState &&
                 typeof metaData.editorState === 'object' &&
@@ -721,16 +909,23 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error(`[NovelCRUD] Gagal mengonsumsi status onboarding untuk '${novelTitle}':`, error);
             return { success: false, shouldShow: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     ipcMain.handle('mark-new-novel-onboarding-seen', async (event, { novelTitle, expectedNovelId } = {}) => {
+        let lease = null;
         try {
             if (!novelTitle) {
                 return { success: false, message: 'Judul novel kosong.' };
             }
 
             const metaPath = resolveNovelFile(novelTitle, 'novel-meta.json');
+            const held = novelScope.hold('Status onboarding tidak disimpan',
+                { novels: [resolveNovelPath(novelTitle)] });
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             const metaData = readNovelMeta(metaPath);
             const onboarding = ensureEditorState(metaData);
             const novelId = metaData.id || onboarding.createdForId || null;
@@ -765,40 +960,66 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error(`[NovelCRUD] Gagal menandai onboarding untuk '${novelTitle}':`, error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Update deskripsi story ----
-    ipcMain.handle('update-story-desc', async (event, { novelTitle, storyDesc }) => {
+    // Tidak punya pemanggil produk lagi (Profil memakai update-novel-details), tetapi
+    // tetap dipasang untuk kompatibilitas pemanggil lama. Ia menulis dokumen yang sama
+    // dengan domain Profil, jadi gerbangnya juga sama: tanpa baseline sah ditolak.
+    ipcMain.handle('update-story-desc', async (event, { novelTitle, storyDesc, baseline } = {}) => {
+        let lease = null;
         try {
+            const novelPath = resolveNovelPath(novelTitle);
             const metaPath = resolveNovelFile(novelTitle, 'novel-meta.json');
-            let metaData = {};
-
-            if (fs.existsSync(metaPath)) {
-                metaData = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-            }
+            const opened = _openProfileWrite(event, baseline, novelPath, 'Deskripsi novel tidak disimpan');
+            if (opened.refusal) return opened.refusal;
+            lease = opened.lease;
+            const metaData = opened.metaData;
 
             metaData.storyDesc = storyDesc;
-            writeNovelMeta(metaPath, metaData);
+            const written = writeNovelMeta(metaPath, metaData);
+            const profileBaseline = editorSessions.renew(opened.session, opened.entry,
+                { 'novel-meta.json': tokenOfWritten('novel-meta.json', written) });
             console.log(`[NovelCRUD] storyDesc untuk '${novelTitle}' diperbarui: "${storyDesc}"`);
 
-            return { success: true, message: 'Deskripsi novel berhasil diperbarui!' };
+            return { success: true, message: 'Deskripsi novel berhasil diperbarui!', profileBaseline };
         } catch (error) {
             console.error(`[NovelCRUD] Gagal memperbarui storyDesc untuk '${novelTitle}':`, error);
             return { success: false, message: `Gagal memperbarui: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Ambil detail hub (metadata novel + migrasi legacy) ----
-    ipcMain.handle('get-hub-details', async (event, novelTitle) => {
+    // Argumen kedua cuma dikirim editor: `{session:{generation}}` meminta baseline
+    // Profil dari pembacaan yang sama. Pemanggil lain (player, preview hub) tidak
+    // mengirimnya dan jawabannya tetap seperti sebelumnya.
+    ipcMain.handle('get-hub-details', async (event, novelTitle, options) => {
+        let lease = null;
         try {
             const novelPath = resolveNovelPath(novelTitle);
             const metaPath = resolveNovelFile(novelTitle, 'novel-meta.json');
-
-            if (fs.existsSync(metaPath)) {
-                const metaData = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-                const profileMedia = getProfileMediaWithFallback(novelPath, metaData);
+            const sessionRequest = options && typeof options === 'object' ? options.session : undefined;
+            const docs = editorSessions.readDocuments(novelPath, 'profile');
+            const metaDoc = docs['novel-meta.json'];
+            if (metaDoc.state === 'corrupt' || metaDoc.state === 'unreadable') {
                 return {
+                    success: false,
+                    code: metaDoc.state === 'corrupt' ? 'DOKUMEN_RUSAK' : 'DOKUMEN_TIDAK_TERBACA',
+                    message: 'Gagal membaca detail hub: novel-meta.json ' + (metaDoc.state === 'corrupt'
+                        ? 'rusak (' + metaDoc.error + ')' : 'tidak dapat dibaca (' + metaDoc.error + ')') +
+                        '. Berkasnya tidak diubah.'
+                };
+            }
+
+            if (metaDoc.state === 'ok') {
+                const metaData = metaDoc.value;
+                const profileMedia = getProfileMediaWithFallback(novelPath, metaData);
+                return Object.assign({
                     success: true,
                     isMetaJson: true,
                     title: metaData.title || novelTitle,
@@ -815,20 +1036,56 @@ function registerHandlers(deps) {
                     promotionalVideo: profileMedia.promotionalVideo,
                     id: metaData.id || null,
                     editorState: metaData.editorState || {}
-                };
+                }, _baselineFields(editorSessions.issue(event, sessionRequest, 'profile', novelPath, docs),
+                    'profileBaseline'));
             }
+
+            // Migrasi otomatis ini satu-satunya tulisan di handler baca ini. Novel yang
+            // menunjuk ke luar akar ditolak seluruhnya, index.html-nya pun tidak dibaca.
+            // Novel yang sedang dipegang atau menunggu pemulihan tetap dijawab dari
+            // index.html tanpa menulis meta; migrasinya dicoba lagi di permintaan berikutnya.
+            const migrationPrefix = 'Metadata novel lama belum dimigrasikan';
+            const found = novelScope.locate(migrationPrefix, { novels: [novelPath] });
+            if (found.refusal) return found.refusal;
 
             const hubPath = path.join(novelPath, 'index.html');
             if (!fs.existsSync(hubPath)) {
-                return { success: false, message: 'File index.html atau novel-meta.json tidak ditemukan.' };
+                // Folder novel tanpa metadata sama sekali. Untuk editor dijawab sebagai
+                // profil kosong dengan baseline "belum ada", supaya formulirnya dikosongkan
+                // (bukan menyisakan isi novel sebelumnya) dan simpan pertama boleh membuat
+                // berkasnya. Pemanggil lain tetap menerima jawaban lama.
+                if (sessionRequest === undefined) {
+                    return { success: false, message: 'File index.html atau novel-meta.json tidak ditemukan.' };
+                }
+                return Object.assign({
+                    success: true, isMetaJson: false, metaMissing: true, title: novelTitle, storyDesc: '',
+                    description: '', genre: '', author: '', illustrator: '', vnMapper: '', version: '',
+                    targetViewport: targetViewport.dariMeta({}), discordRpc: novelRpc.dariMeta({}),
+                    cover: findLegacyCover(novelPath), promotionalVideo: findLegacyPromoVideo(novelPath),
+                    id: null, editorState: {}
+                }, _baselineFields(editorSessions.issue(event, sessionRequest, 'profile', novelPath, docs),
+                    'profileBaseline'));
             }
 
+            const entered = novelScope.enter(migrationPrefix, found.located);
+            if (entered.lease) lease = entered.lease;
             const metaData = migrateFromLegacyIndexHtml(hubPath, novelTitle);
             const profileMedia = getProfileMediaWithFallback(novelPath, metaData);
-            writeNovelMeta(metaPath, metaData);
-            console.log(`[NovelCRUD] Auto-migrasi novel-meta.json dibuat untuk legacy novel '${novelTitle}'`);
+            if (lease && fs.existsSync(metaPath)) {
+                // Penulis lain membuat novel-meta.json di antara pembacaan di atas dan lease.
+                // Tidak ditimpa; baseline tetap "belum ada", jadi simpan dari jawaban ini
+                // ditolak basi dan kreator diminta memuat ulang.
+                console.warn('[NovelCRUD] novel-meta.json dibuat penulis lain selama migrasi; tidak ditimpa.');
+            } else if (lease) {
+                const written = writeNovelMeta(metaPath, metaData);
+                docs['novel-meta.json'] = { name: 'novel-meta.json', state: 'ok',
+                    token: tokenOfWritten('novel-meta.json', written) };
+                console.log(`[NovelCRUD] Auto-migrasi novel-meta.json dibuat untuk legacy novel '${novelTitle}'`);
+            } else {
+                console.warn('[NovelCRUD] ' + entered.refusal.message);
+            }
 
-            return {
+            return Object.assign({
                 success: true,
                 isMetaJson: true,
                 title: metaData.title || novelTitle,
@@ -844,10 +1101,14 @@ function registerHandlers(deps) {
                 cover: profileMedia.cover,
                 promotionalVideo: profileMedia.promotionalVideo,
                 id: metaData.id || null,
-                editorState: metaData.editorState || {}
-            };
+                editorState: metaData.editorState || {},
+                metaMigrated: docs['novel-meta.json'].state === 'ok',
+                migrationIssue: lease ? null : { code: entered.refusal.code, message: entered.refusal.message }
+            }, _baselineFields(editorSessions.issue(event, sessionRequest, 'profile', novelPath, docs), 'profileBaseline'));
         } catch (error) {
             return { success: false, message: `Gagal membaca detail hub: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -872,6 +1133,7 @@ function registerHandlers(deps) {
         let renamed = false;
         let novelPath = null;
         let oldPath = null;
+        let lease = null;
         // Snapshot isi slot SEBELUM disentuh. Tanpa ini, kegagalan di tengah
         // migrasi meninggalkan sebagian slot memakai nama BARU sementara
         // foldernya sudah dikembalikan ke nama LAMA — lebih buruk daripada
@@ -883,14 +1145,23 @@ function registerHandlers(deps) {
             const safeNew = validatePathComponent(String(newTitle || '').trim(), 'Nama novel baru');
 
             oldPath = resolveNovelPath(safeOld);
+            const newPath = resolveNovelPath(safeNew);
+            // Asal dan tujuan dipegang sekaligus, semua atau tidak sama sekali, sebelum
+            // pemeriksaan apa pun. Tujuan ikut ditanyakan ke discovery: jurnal tertunda
+            // milik chapter di path tujuan (novel lama yang sudah dihapus atau pindah)
+            // akan memulihkan isinya ke dalam novel yang baru pindah ke sana.
+            const held = novelScope.hold('Nama novel tidak diganti', { novels: [oldPath, newPath] });
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             if (!fs.existsSync(oldPath)) {
                 return { success: false, message: 'Novel yang mau diganti namanya tidak ditemukan.' };
             }
+            const blocked = _novelHasPendingChapter(safeOld);
+            if (blocked) return blocked;
             if (safeOld === safeNew) {
                 return { success: true, message: 'Nama novel tidak berubah.', novelTitle: safeOld, renamed: false };
             }
 
-            const newPath = resolveNovelPath(safeNew);
             // Ditolak SEBELUM apa pun disentuh. Di Windows perbandingan nama folder
             // tidak peka huruf besar-kecil, jadi "novelku" vs "Novelku" akan menimpa.
             if (fs.existsSync(newPath)) {
@@ -1024,14 +1295,30 @@ function registerHandlers(deps) {
                 pesan += ' Nama folder TIDAK bisa dikembalikan — periksa folder novel secara manual.';
             }
             return { success: false, rolledBack, slotGagalPulih, message: pesan };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Rename chapter ----
+    // Struktur chapter adalah inventaris novel (manifest, chapterConfig hub, dan media
+    // per folder menyebut nama foldernya), jadi rename/hapus/buat chapter memegang lock
+    // novel ditambah kunci chapter yang disentuh. Kunci chapter disebut sendiri karena
+    // chapter junction ke novel lain tidak tercakup lock novel ini.
     ipcMain.handle('rename-chapter', async (event, { novelTitle, oldChapterName, newChapterName }) => {
+        let lease = null;
         try {
             const oldPath = resolveChapterPath(novelTitle, oldChapterName);
             const newPath = resolveChapterPath(novelTitle, newChapterName);
+
+            // Asal dan tujuan sekaligus, sebelum pemeriksaan apa pun.
+            const held = novelScope.hold('Nama chapter tidak diubah',
+                { novels: [resolveNovelPath(novelTitle)], chapters: [oldPath, newPath] });
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+
+            const blocked = _chapterReadable(novelTitle, oldChapterName);
+            if (blocked) return blocked;
 
             if (fs.existsSync(newPath)) {
                 return { success: false, message: 'Nama chapter tersebut sudah ada.' };
@@ -1040,13 +1327,22 @@ function registerHandlers(deps) {
             return { success: true, message: 'Nama chapter berhasil diubah.' };
         } catch (error) {
             return { success: false, message: `Gagal mengubah nama: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Hapus chapter ----
     ipcMain.handle('delete-chapter', async (event, { novelTitle, chapterName }) => {
+        let lease = null;
         try {
             const chapterPath = resolveChapterPath(novelTitle, chapterName);
+            const held = novelScope.hold('Chapter tidak dihapus',
+                { novels: [resolveNovelPath(novelTitle)], chapters: [chapterPath] });
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            const blocked = _chapterReadable(novelTitle, chapterName);
+            if (blocked) return blocked;
             if (fs.existsSync(chapterPath)) {
                 fs.rmSync(chapterPath, { recursive: true, force: true });
                 return { success: true, message: `Chapter '${chapterName}' berhasil dihapus.` };
@@ -1054,11 +1350,14 @@ function registerHandlers(deps) {
             return { success: false, message: 'Chapter tidak ditemukan.' };
         } catch (error) {
             return { success: false, message: `Gagal menghapus chapter: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Buat chapter baru ----
     ipcMain.handle('create-new-chapter', async (event, { storyTitle, newChapterName }) => {
+        let lease = null;
         try {
             if (!newChapterName || !newChapterName.trim()) {
                 return { success: false, message: 'Nama chapter tidak boleh kosong.' };
@@ -1067,6 +1366,12 @@ function registerHandlers(deps) {
             const safeChapterName = validatePathComponent(newChapterName, 'Nama chapter');
             const novelDir = resolveNovelPath(safeStoryTitle);
             const newChapterPath = resolveChapterPath(safeStoryTitle, safeChapterName);
+
+            // player.html level novel bisa ikut ditulis di bawah, jadi lock novel.
+            const held = novelScope.hold('Chapter tidak dibuat',
+                { novels: [novelDir], chapters: [newChapterPath] });
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
 
             if (fs.existsSync(newChapterPath)) {
                 return { success: false, message: `Chapter '${safeChapterName}' sudah ada.` };
@@ -1115,6 +1420,8 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[NovelCRUD] Gagal membuat chapter baru:', error);
             return { success: false, message: `Gagal membuat chapter: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -1175,34 +1482,44 @@ function registerHandlers(deps) {
         return Array.from(flags).sort();
     }
 
+    // `payload.session = {generation}` cuma dikirim view Struktur Chapter: baseline dan
+    // hidden/badge Chapter Select diterbitkan dari pembacaan yang sama dengan daftar
+    // ini. Pembaca lain (daftar chapter editor achievement) tidak mengirimnya, tidak
+    // menggugurkan baseline view, dan tetap dijawab walau hub-config.json bermasalah.
     ipcMain.handle('chapter-manifest:get', async (event, payload = {}) => {
         try {
-            const { novelTitle } = payload || {};
+            const { novelTitle, session } = payload || {};
             const safeNovelTitle = validatePathComponent(novelTitle, 'Nama novel');
             const novelPath = resolvePathWithinRoot(visualNovelsDirectory, safeNovelTitle);
             const chapters = _listMainChapterFolders(novelPath);
-            const manifestPath = resolvePathWithinRoot(visualNovelsDirectory, safeNovelTitle, 'chapters.json');
-            let manifest = null;
-            if (fs.existsSync(manifestPath)) {
-                try {
-                    const data = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-                    manifest = Array.isArray(data) ? data : null;
-                } catch (e) {
-                    return { success: false, message: `chapters.json ada tapi tidak valid: ${e.message}` };
-                }
+            const docs = editorSessions.readDocuments(novelPath, 'manifest');
+            const manifestDoc = docs['chapters.json'];
+            if (manifestDoc.state === 'corrupt' || manifestDoc.state === 'unreadable') {
+                return { success: false, code: manifestDoc.state === 'corrupt' ? 'DOKUMEN_RUSAK' : 'DOKUMEN_TIDAK_TERBACA',
+                    message: 'chapters.json ada tapi ' + (manifestDoc.state === 'corrupt' ? 'tidak valid' : 'tidak dapat dibaca') +
+                        ': ' + manifestDoc.error + '. Berkasnya tidak diubah.' };
             }
+            const configDoc = docs['hub-config.json'];
+            const chapterMeta = configDoc.state === 'ok' ? chapterMetaOf(configDoc.value) : (configDoc.state === 'missing' ? {} : null);
+            if (chapterMeta === null && session !== undefined) {
+                return { success: false, code: configDoc.state === 'corrupt' ? 'DOKUMEN_RUSAK' : 'DOKUMEN_TIDAK_TERBACA',
+                    message: 'hub-config.json ' + (configDoc.state === 'corrupt' ? 'tidak valid' : 'tidak dapat dibaca') + ' (' +
+                        configDoc.error + '), jadi Sembunyikan/Badge Chapter Select tidak dapat dimuat. Berkasnya tidak diubah.' };
+            }
+            const manifest = manifestDoc.state === 'ok' ? manifestDoc.value : null;
             // Entri manifest yang foldernya sudah tidak ada (rename/hapus manual).
             const missingFolders = (manifest || [])
                 .filter((m) => m && m.folder && !chapters.includes(m.folder))
                 .map((m) => m.folder);
-            return {
+            return Object.assign({
                 success: true,
                 exists: !!manifest,
                 manifest: manifest || [],
                 chapters,
                 missingFolders,
                 knownFlags: _scanKnownHubFlags(novelPath),
-            };
+                chapterMeta
+            }, _baselineFields(editorSessions.issue(event, session, 'manifest', novelPath, docs), 'baseline'));
         } catch (error) {
             return { success: false, message: error.message };
         }
@@ -1220,24 +1537,35 @@ function registerHandlers(deps) {
      * Sekarang renderer hanya mengirim metadata chapter (`chapterMeta`), dan
      * config canonical dibaca dari DISK di sini. Draft Hub lain tak punya jalan
      * untuk menumpang.
+     *
+     * VN-07 C3G: payload wajib menyebut `baseline` dari chapter-manifest:get. Dokumen
+     * yang benar-benar ditulis (chapters.json, dan hub-config.json bila `chapterMeta`
+     * dikirim) dibandingkan dengan revisi baseline di bawah lease sebelum write
+     * pertama. Berkas rusak ditolak, bukan "dimulai bersih".
      */
     ipcMain.handle('chapter-manifest:save', async (event, payload = {}) => {
+        let lease = null;
         try {
-            const { novelTitle, entries, chapterMeta } = payload || {};
+            const { novelTitle, entries, chapterMeta, baseline } = payload || {};
             if (!Array.isArray(entries)) return { success: false, message: 'Format manifest tidak valid (harus array).' };
             const safeNovelTitle = validatePathComponent(novelTitle, 'Nama novel');
             const novelPath = resolvePathWithinRoot(visualNovelsDirectory, safeNovelTitle);
+            const writesConfig = !!chapterMeta && typeof chapterMeta === 'object';
+            // Daftar folder, chapters.json, hub-config.json, dan rollback-nya di bawah
+            // lease yang sama.
+            const opened = _openDomainWrite(event, baseline, 'manifest', novelPath,
+                writesConfig ? ['chapters.json', 'hub-config.json'] : ['chapters.json'], 'Manifest chapter tidak disimpan');
+            if (opened.refusal) return opened.refusal;
+            lease = opened.lease;
             const chapters = _listMainChapterFolders(novelPath);
             const manifestPath = resolvePathWithinRoot(visualNovelsDirectory, safeNovelTitle, 'chapters.json');
+            const manifestDoc = opened.docs['chapters.json'];
 
             // Baseline-preserving: entri lama dengan folder sama di-merge, supaya
             // field yang tak dimodel UI manifest (dari versi mendatang) tak hilang.
             const oldByFolder = {};
-            if (fs.existsSync(manifestPath)) {
-                try {
-                    const old = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-                    if (Array.isArray(old)) old.forEach((m) => { if (m && m.folder) oldByFolder[m.folder] = m; });
-                } catch (e) { /* manifest lama korup — mulai bersih */ }
+            if (manifestDoc.state === 'ok') {
+                manifestDoc.value.forEach((m) => { if (m && m.folder) oldByFolder[m.folder] = m; });
             }
 
             const skipped = [];
@@ -1267,25 +1595,25 @@ function registerHandlers(deps) {
 
             // --- Siapkan sisi kedua: hub-config.json dari DISK, bukan dari renderer ---
             const configPath = resolvePathWithinRoot(visualNovelsDirectory, safeNovelTitle, 'hub-config.json');
-            let configLama = null;      // isi mentah untuk rollback
+            const configDoc = opened.docs['hub-config.json'];
             let configBaru = null;      // null = tak perlu ditulis
             let chapterConfigCanonical = null;
 
-            if (chapterMeta && typeof chapterMeta === 'object') {
-                let cfg = {};
-                if (fs.existsSync(configPath)) {
-                    configLama = fs.readFileSync(configPath, 'utf-8');
-                    try {
-                        cfg = JSON.parse(configLama);
-                    } catch (e) {
-                        return { success: false, message: `hub-config.json tidak valid, metadata chapter tidak disimpan: ${e.message}` };
+            if (writesConfig) {
+                // Salinan dari byte pembacaan yang sama dengan revisinya; nilai hasil parse
+                // dokumen sesi tidak dimutasi.
+                const cfg = configDoc.state === 'ok' ? JSON.parse(configDoc.bytes.toString('utf8')) : {};
+                if (!cfg.chapterConfig || typeof cfg.chapterConfig !== 'object' || Array.isArray(cfg.chapterConfig)) {
+                    cfg.chapterConfig = {};
+                }
+
+                for (const folder of Object.keys(chapterMeta)) {
+                    const current = cfg.chapterConfig[folder];
+                    if (current !== undefined && (!current || typeof current !== 'object' || Array.isArray(current))) {
+                        return { success: false, code: 'DOKUMEN_RUSAK', message: 'Manifest chapter tidak disimpan karena ' +
+                            'hub-config.json memuat chapterConfig "' + folder + '" yang bukan objek. Berkasnya tidak diubah.' };
                     }
                 }
-                if (!cfg.chapterConfig || typeof cfg.chapterConfig !== 'object') cfg.chapterConfig = {};
-
-                // Kunci milik PLAYER hidup di objek yang sama — jangan ikut terhapus
-                // saat hidden/badge dikosongkan.
-                const PLAYER_KEYS = ['spriteSlots', 'restrictions'];
                 Object.keys(chapterMeta).forEach((folder) => {
                     const meta = chapterMeta[folder] || {};
                     const hidden = meta.hidden === true;
@@ -1296,8 +1624,11 @@ function registerHandlers(deps) {
                         if (hidden) cc.hidden = true; else delete cc.hidden;
                         if (badge) cc.badge = badge; else delete cc.badge;
                     } else if (cc) {
+                        // Entri ikut dibuang cuma bila memang kosong. Kunci milik player
+                        // (spriteSlots, restrictions) dan field yang belum dimodel UI ini
+                        // hidup di objek yang sama dan tidak boleh ikut hilang.
                         delete cc.hidden; delete cc.badge;
-                        if (!PLAYER_KEYS.some((k) => cc[k] !== undefined)) delete cfg.chapterConfig[folder];
+                        if (Object.keys(cc).length === 0) delete cfg.chapterConfig[folder];
                     }
                 });
                 configBaru = JSON.stringify(cfg, null, 2);
@@ -1305,8 +1636,9 @@ function registerHandlers(deps) {
             }
 
             // --- Commit terkoordinasi: kegagalan sisi kedua MEMULIHKAN sisi pertama ---
-            const manifestLama = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, 'utf-8') : null;
-            atomicWriteFileSync(manifestPath, JSON.stringify(finalEntries, null, 2), { encoding: 'utf8' });
+            const manifestLama = manifestDoc.state === 'ok' ? manifestDoc.bytes : null;
+            const manifestBaru = JSON.stringify(finalEntries, null, 2);
+            atomicWriteFileSync(manifestPath, manifestBaru, { encoding: 'utf8' });
 
             if (configBaru !== null) {
                 try {
@@ -1318,10 +1650,13 @@ function registerHandlers(deps) {
                     let pulih = true;
                     try {
                         if (manifestLama === null) fs.unlinkSync(manifestPath);
-                        else atomicWriteFileSync(manifestPath, manifestLama, { encoding: 'utf8' });
+                        else atomicWriteFileSync(manifestPath, manifestLama);
                     } catch (e2) {
                         pulih = false;
                         console.error('[NovelCRUD] Rollback chapters.json GAGAL:', e2);
+                        // Disk tidak lagi sama dengan baseline mana pun yang beredar.
+                        editorSessions.invalidate(chapterCoordinator.novelKey(novelPath), ['manifest'],
+                            'oleh simpan Struktur Chapter yang gagal dipulihkan');
                     }
                     return {
                         success: false,
@@ -1333,6 +1668,9 @@ function registerHandlers(deps) {
                 }
             }
 
+            const revisions = { 'chapters.json': tokenOfWritten('chapters.json', manifestBaru) };
+            if (configBaru !== null) revisions['hub-config.json'] = tokenOfWritten('hub-config.json', configBaru);
+            const nextBaseline = editorSessions.renew(opened.session, opened.entry, revisions);
             console.log(`[NovelCRUD] chapters.json disimpan untuk '${novelTitle}' (${finalEntries.length} entri).`);
             return {
                 success: true,
@@ -1341,21 +1679,35 @@ function registerHandlers(deps) {
                 novelTitle: safeNovelTitle,
                 manifest: finalEntries,
                 chapterConfig: chapterConfigCanonical,
+                chapterMeta: configBaru !== null ? chapterMetaOf(JSON.parse(configBaru)) : null,
+                baseline: nextBaseline
             };
         } catch (error) {
             return { success: false, message: `Gagal menyimpan manifest: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
+    // Menghapus juga menimpa: chapters.json yang berubah sesudah view dimuat (mis. cover
+    // hasil transaksi rujukan aset) ikut hilang. Gerbang baseline-nya sama dengan simpan.
     ipcMain.handle('chapter-manifest:delete', async (event, payload = {}) => {
+        let lease = null;
         try {
-            const { novelTitle } = payload || {};
+            const { novelTitle, baseline } = payload || {};
             const safeNovelTitle = validatePathComponent(novelTitle, 'Nama novel');
             const manifestPath = resolvePathWithinRoot(visualNovelsDirectory, safeNovelTitle, 'chapters.json');
-            if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);
-            return { success: true, message: 'Manifest dihapus — urutan chapter kembali otomatis (alfabetis + heuristik prolog/angka).' };
+            const opened = _openDomainWrite(event, baseline, 'manifest',
+                resolvePathWithinRoot(visualNovelsDirectory, safeNovelTitle), ['chapters.json'], 'Manifest chapter tidak dihapus');
+            if (opened.refusal) return opened.refusal;
+            lease = opened.lease;
+            if (opened.docs['chapters.json'].state === 'ok') fs.unlinkSync(manifestPath);
+            return { success: true, message: 'Manifest dihapus. Urutan chapter kembali otomatis (alfabetis + heuristik prolog/angka).',
+                baseline: editorSessions.renew(opened.session, opened.entry, { 'chapters.json': 'missing' }) };
         } catch (error) {
             return { success: false, message: `Gagal menghapus manifest: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -1407,11 +1759,16 @@ function registerHandlers(deps) {
     // overwrite: true = timpa player.html yang ada (reset dari template)
     // chapter kosong = scaffold di level NOVEL (D2)
     ipcMain.handle('chapter-player:scaffold', async (event, { storyTitle, chapter, template, overwrite }) => {
+        let lease = null;
         try {
+            const notFound = chapter ? 'Folder chapter tidak ditemukan.' : 'Folder novel tidak ditemukan.';
             const targetDir = _playerCodeTarget(storyTitle, chapter);
-            if (!targetDir || !fs.existsSync(targetDir)) {
-                return { success: false, message: chapter ? 'Folder chapter tidak ditemukan.' : 'Folder novel tidak ditemukan.' };
-            }
+            if (!targetDir) return { success: false, message: notFound };
+            const held = novelScope.hold('player.html tidak dibuat',
+                _codeWriteScope(storyTitle, chapter, targetDir, [path.join(targetDir, 'player.html')]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            if (!fs.existsSync(targetDir)) return { success: false, message: notFound };
             const result = scaffoldChapterPlayer(targetDir, {
                 novelTitle: storyTitle,
                 chapterName: chapter || storyTitle,
@@ -1425,18 +1782,26 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[NovelCRUD] Gagal scaffold custom player:', error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     ipcMain.handle('chapter-player:remove', async (event, { storyTitle, chapter }) => {
+        let lease = null;
         try {
             const dir = _playerCodeTarget(storyTitle, chapter);
             if (!dir) return { success: false, message: 'Path tidak valid.' };
             const p = path.join(dir, 'player.html');
+            const held = novelScope.hold('player.html tidak dihapus', _codeWriteScope(storyTitle, chapter, dir, [p]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             if (fs.existsSync(p)) fs.unlinkSync(p);
             return { success: true, exists: false, scope: chapter ? 'chapter' : 'novel' };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -1488,6 +1853,19 @@ function registerHandlers(deps) {
         }
         if (parts.length !== 1) return null;
         return resolvePathWithinRoot(base, validatePathComponent(parts[0], 'Nama chapter'));
+    }
+
+    // Writer berkas berkode/CSS (VN-07 C3C) memegang lock novel, ditambah folder target
+    // kalau scope-nya chapter dan subfolder yang ditulisi (`extensions/`): junction ke
+    // novel lain tidak tercakup lock novel ini, jadi kuncinya harus milik pemilik
+    // fisiknya. `files` cuma diperiksa containment-nya. Semuanya dihitung dari hasil
+    // _playerCodeTarget, bukan string renderer.
+    function _codeWriteScope(storyTitle, chapter, targetDir, files, folders) {
+        return {
+            novels: [_novelDirGuarded(storyTitle)],
+            chapters: (chapter ? [targetDir] : []).concat(folders || []),
+            files: files || []
+        };
     }
     function _listExtensions(dir) {
         const extDir = path.join(dir, 'extensions');
@@ -1603,16 +1981,23 @@ function registerHandlers(deps) {
 
     // Buat theme.css (novel-level bila chapter kosong; chapter-level bila diisi).
     ipcMain.handle('player-code:scaffold-theme', async (event, { storyTitle, chapter, overwrite }) => {
+        let lease = null;
         try {
             const dir = _playerCodeTarget(storyTitle, chapter);
-            if (!dir || !fs.existsSync(dir)) return { success: false, message: 'Folder target tidak ditemukan.' };
+            if (!dir) return { success: false, message: 'Folder target tidak ditemukan.' };
             const p = path.join(dir, 'theme.css');
+            const held = novelScope.hold('theme.css tidak dibuat', _codeWriteScope(storyTitle, chapter, dir, [p]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            if (!fs.existsSync(dir)) return { success: false, message: 'Folder target tidak ditemukan.' };
             if (fs.existsSync(p) && overwrite !== true) return { success: true, created: false, exists: true };
             atomicWriteFileSync(p, chapter ? CHAPTER_THEME_CSS_TEMPLATE : NOVEL_THEME_CSS_TEMPLATE, { encoding: 'utf8' });
             console.log(`[NovelCRUD] theme.css dibuat: ${p}`);
             return { success: true, created: true, path: p };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -1632,10 +2017,15 @@ function registerHandlers(deps) {
     });
 
     ipcMain.handle('player-code:write-theme', async (event, { storyTitle, chapter, content }) => {
+        let lease = null;
         try {
             const dir = _playerCodeTarget(storyTitle, chapter);
-            if (!dir || !fs.existsSync(dir)) return { success: false, message: 'Folder target tidak ditemukan.' };
+            if (!dir) return { success: false, message: 'Folder target tidak ditemukan.' };
             const p = path.join(dir, 'theme.css');
+            const held = novelScope.hold('theme.css tidak disimpan', _codeWriteScope(storyTitle, chapter, dir, [p]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            if (!fs.existsSync(dir)) return { success: false, message: 'Folder target tidak ditemukan.' };
             const text = String(content == null ? '' : content);
             // File kosong = tak ada override → hapus daripada meninggalkan berkas
             // kosong yang membingungkan di folder kreator.
@@ -1647,6 +2037,8 @@ function registerHandlers(deps) {
             return { success: true, removed: false, path: p };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -1702,10 +2094,15 @@ function registerHandlers(deps) {
     }
 
     ipcMain.handle('player-code:set-file-enabled', async (event, { storyTitle, chapter, file, enabled } = {}) => {
+        let lease = null;
         try {
             const dir = _playerCodeTarget(storyTitle, chapter);
             const p = _fileStatePaths(dir, file);
             if (!p) return { success: false, message: 'Berkas tidak valid.' };
+            const held = novelScope.hold('Status berkas tidak diubah',
+                _codeWriteScope(storyTitle, chapter, dir, [p.aktif, p.nonaktif], [path.dirname(p.aktif)]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             const dari = enabled ? p.nonaktif : p.aktif;
             const ke = enabled ? p.aktif : p.nonaktif;
             if (!fs.existsSync(dari)) {
@@ -1721,6 +2118,8 @@ function registerHandlers(deps) {
             return { success: true, state: _fileState(dir, file) };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -1891,10 +2290,16 @@ function registerHandlers(deps) {
     });
 
     ipcMain.handle('player-code:write-file', async (event, { storyTitle, chapter, file, content }) => {
+        let lease = null;
         try {
             const dir = _playerCodeTarget(storyTitle, chapter);
             const p = _resolvePlayerCodeFile(dir, file);
             if (!p) return { success: false, message: 'Berkas tidak valid.' };
+            // Folder extensions/ ikut disebut: mkdir rekursif dan tulisan di bawah lewat sana.
+            const held = novelScope.hold('Berkas kode tidak disimpan',
+                _codeWriteScope(storyTitle, chapter, dir, [p], [path.dirname(p)]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             if (!fs.existsSync(dir)) return { success: false, message: 'Folder target tidak ditemukan.' };
             // player.html TIDAK dihapus saat kosong (berbeda dari theme.css): ia berkas
             // struktural inti; mengosongkannya = hapus target dari layar Berkas/custom-player.
@@ -1905,6 +2310,8 @@ function registerHandlers(deps) {
             return { success: true, path: p };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -1957,6 +2364,7 @@ function registerHandlers(deps) {
     // menekan tombol yang berbunyi "ambil alih". Yang benar adalah pintu terpisah,
     // bukan validasi apply yang dilonggarkan.
     ipcMain.handle('player-code:take-over-scene', async (event, { storyTitle, chapter, scene } = {}) => {
+        let lease = null;
         try {
             if (!scene || !/^[\w-]+$/.test(String(scene))) {
                 return { success: false, message: 'Nama scene tidak valid.' };
@@ -1964,7 +2372,11 @@ function registerHandlers(deps) {
             const nama = String(scene);
             const dir = _playerCodeTarget(storyTitle, chapter);
             const playerFile = dir ? path.join(dir, 'player.html') : null;
-            if (!playerFile || !fs.existsSync(playerFile)) {
+            if (!playerFile) return { success: false, message: 'player.html target belum ada.' };
+            const held = novelScope.hold('Scene tidak diambil alih', _codeWriteScope(storyTitle, chapter, dir, [playerFile]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            if (!fs.existsSync(playerFile)) {
                 return { success: false, message: 'player.html target belum ada.' };
             }
             const creatorHtml = fs.readFileSync(playerFile, 'utf-8');
@@ -2005,6 +2417,8 @@ function registerHandlers(deps) {
             return { success: true, nama };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -2162,11 +2576,18 @@ function registerHandlers(deps) {
      * mendarat di luar kotak. Diperingatkan sekali, bukan dilarang.
      */
     ipcMain.handle('player-code:take-over-role', async (event, { storyTitle, chapter, role, force } = {}) => {
+        let lease = null;
         try {
             if (!role || !/^[a-z][\w-]*$/i.test(role)) return { success: false, message: 'Peran tidak valid.' };
             const dir = _playerCodeTarget(storyTitle, chapter);
             const playerFile = dir ? path.join(dir, 'player.html') : null;
-            if (!playerFile || !fs.existsSync(playerFile)) {
+            if (!playerFile) return { success: false, message: 'player.html target belum ada.' };
+            // Jawaban needsConfirm juga lahir di bawah lease ini, lalu lease dilepas: kreator
+            // mengonfirmasi tanpa lock, dan panggilan force berikutnya menilai ulang dari disk.
+            const held = novelScope.hold('Peran tidak diambil alih', _codeWriteScope(storyTitle, chapter, dir, [playerFile]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            if (!fs.existsSync(playerFile)) {
                 return { success: false, message: 'player.html target belum ada.' };
             }
             const creatorHtml = fs.readFileSync(playerFile, 'utf-8');
@@ -2206,6 +2627,8 @@ function registerHandlers(deps) {
             return { success: true, role, keturunan: eng.keturunan, induk: eng.induk };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -2291,10 +2714,15 @@ function registerHandlers(deps) {
     // story ADALAH scene, dedup shim yang SUDAH ADA (kembar.remove) membuat versi
     // kreator MENANG runtime — tak perlu jalur baru.
     ipcMain.handle('player-code:take-over-story', async (event, { storyTitle, chapter } = {}) => {
+        let lease = null;
         try {
             const dir = _playerCodeTarget(storyTitle, chapter);
             if (!dir) return { success: false, message: 'Target tidak valid.' };
             const playerFile = path.join(dir, 'player.html');
+            const held = novelScope.hold('Layar cerita tidak diambil alih',
+                _codeWriteScope(storyTitle, chapter, dir, [playerFile]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             if (!fs.existsSync(playerFile)) return { success: false, message: 'player.html target belum ada.' };
             const storyMarkup = _extractEngineStory();
             if (!storyMarkup) return { success: false, message: 'Section story engine tak ditemukan/seimbang.' };
@@ -2306,6 +2734,8 @@ function registerHandlers(deps) {
             return { success: true, roles: _rolesInMarkup(storyMarkup).map(o => o.role) };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -2313,11 +2743,17 @@ function registerHandlers(deps) {
     // dari `data-player-omit` pada section story kreator. IN-FILE (bukan JSON), dibaca
     // engine (tahan warn) & editor (state 'omitted'). Butuh story sudah dimiliki.
     ipcMain.handle('player-code:set-role-omit', async (event, { storyTitle, chapter, role, omit } = {}) => {
+        let lease = null;
         try {
             if (!role || !/^[a-z][\w-]*$/i.test(role)) return { success: false, message: 'Peran tidak valid.' };
             const dir = _playerCodeTarget(storyTitle, chapter);
             const playerFile = dir ? path.join(dir, 'player.html') : null;
-            if (!playerFile || !fs.existsSync(playerFile)) return { success: false, message: 'player.html target belum ada.' };
+            if (!playerFile) return { success: false, message: 'player.html target belum ada.' };
+            const held = novelScope.hold('Penanda peran tidak disimpan',
+                _codeWriteScope(storyTitle, chapter, dir, [playerFile]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            if (!fs.existsSync(playerFile)) return { success: false, message: 'player.html target belum ada.' };
             let html = fs.readFileSync(playerFile, 'utf-8');
 
             // Cari tag pembuka section story (base) milik kreator, di html MENTAH
@@ -2349,6 +2785,8 @@ function registerHandlers(deps) {
             return { success: true, omitted: list };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -2368,15 +2806,23 @@ function registerHandlers(deps) {
 
     // Buat extension starter di extensions/ (novel-level atau chapter-level).
     ipcMain.handle('player-code:scaffold-extension', async (event, { storyTitle, chapter, name }) => {
+        let lease = null;
         try {
             const dir = _playerCodeTarget(storyTitle, chapter);
-            if (!dir || !fs.existsSync(dir)) return { success: false, message: 'Folder target tidak ditemukan.' };
+            if (!dir) return { success: false, message: 'Folder target tidak ditemukan.' };
             let fname = String(name || 'my-extension').trim().replace(/[^a-z0-9-_]/gi, '-');
             if (!fname) fname = 'my-extension';
             if (!fname.endsWith('.js')) fname += '.js';
             const extDir = path.join(dir, 'extensions');
-            fs.mkdirSync(extDir, { recursive: true });
             const p = path.join(extDir, fname);
+            // Starter dan extension.json di lease yang sama; _ensureExtensionManifest tidak
+            // mengunci dirinya sendiri.
+            const held = novelScope.hold('Extension tidak dibuat', _codeWriteScope(storyTitle, chapter, dir,
+                [p, path.join(extDir, 'extension.json')], [extDir]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            if (!fs.existsSync(dir)) return { success: false, message: 'Folder target tidak ditemukan.' };
+            fs.mkdirSync(extDir, { recursive: true });
             if (fs.existsSync(p)) return { success: false, message: 'Extension "' + fname + '" sudah ada.' };
             atomicWriteFileSync(p, _extensionStarter(fname), { encoding: 'utf8' });
             const manifestNote = _ensureExtensionManifest(extDir, fname);
@@ -2384,6 +2830,8 @@ function registerHandlers(deps) {
             return { success: true, created: true, file: fname, manifest: manifestNote };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -2470,6 +2918,7 @@ function registerHandlers(deps) {
 
     // Hapus file code-first player — HANYA theme.css atau extensions/*.js.
     ipcMain.handle('player-code:remove', async (event, { storyTitle, chapter, file }) => {
+        let lease = null;
         try {
             const dir = _playerCodeTarget(storyTitle, chapter);
             if (!dir) return { success: false, message: 'Folder target tidak valid.' };
@@ -2478,6 +2927,11 @@ function registerHandlers(deps) {
             if (!allowed) return { success: false, message: 'File tidak diizinkan.' };
             const p = path.join(dir, file);
             if (!isPathSafe(p, dir)) return { success: false, message: 'Path tidak valid.' };
+            const fileDir = path.dirname(p);
+            const held = novelScope.hold('Berkas kode tidak dihapus', _codeWriteScope(storyTitle, chapter, dir,
+                [p, path.join(fileDir, 'extension.json')], [fileDir]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
             if (fs.existsSync(p)) fs.unlinkSync(p);
             // Rawat extension.json bila yang dihapus adalah extension (koreksi
             // audit #4) — lihat _pruneExtensionManifest di atas.
@@ -2488,6 +2942,8 @@ function registerHandlers(deps) {
             return { success: true, manifest: manifestNote };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -2555,18 +3011,29 @@ function registerHandlers(deps) {
     // (isi file sebelumnya + kunci JSON yang dikosongkan). Tanpa ini, "menerapkan
     // template" jadi aksi merusak yang tak bisa dibatalkan.
     ipcMain.handle('player-template:apply', async (event, { storyTitle, chapter, templateId, force }) => {
+        let lease = null;
         try {
             const tpl = _readPlayerTemplate(templateId);
             if (!tpl) return { success: false, message: 'Template "' + templateId + '" tidak ditemukan.' };
 
             const targetDir = _playerCodeTarget(storyTitle, chapter);
-            if (!targetDir || !fs.existsSync(targetDir)) {
-                return { success: false, message: 'Folder target tidak ditemukan.' };
-            }
+            if (!targetDir) return { success: false, message: 'Folder target tidak ditemukan.' };
 
             const playerPath = path.join(targetDir, 'player.html');
             const themePath = path.join(targetDir, 'theme.css');
             const vocabPath = path.join(targetDir, 'vocab-ui.json');
+            const extTargetDir = path.join(targetDir, 'extensions');
+            // Snapshot Undo, penjaga engine custom, dan seluruh tulisan (termasuk
+            // extension.json lewat _ensureExtensionManifest) di bawah satu lease. Jawaban
+            // needsConfirm dikembalikan lalu lease dilepas; panggilan force berikutnya
+            // memotret ulang dari disk.
+            const held = novelScope.hold('Template player tidak diterapkan', _codeWriteScope(storyTitle, chapter,
+                targetDir, [playerPath, themePath, vocabPath, path.join(extTargetDir, 'extension.json')], [extTargetDir]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            if (!fs.existsSync(targetDir)) {
+                return { success: false, message: 'Folder target tidak ditemukan.' };
+            }
             const readIf = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf-8') : null);
 
             // --- Snapshot SEBELUM menyentuh apa pun ---
@@ -2695,7 +3162,7 @@ function registerHandlers(deps) {
             // mendaftarkan kosakata padahal player.html-nya sudah dicabut.
             const newExtensions = [];
             if (fs.existsSync(tplExt)) {
-                const extDir = path.join(targetDir, 'extensions');
+                const extDir = extTargetDir;
                 fs.mkdirSync(extDir, { recursive: true });
                 fs.readdirSync(tplExt).filter(f => f.endsWith('.js')).forEach((f) => {
                     const tujuan = path.join(extDir, f);
@@ -2728,16 +3195,25 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[NovelCRUD] Gagal menerapkan template player:', error);
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // Undo: pulihkan isi file persis seperti sebelum apply (null = file memang
     // belum ada → dihapus lagi, bukan ditinggal sebagai sisa).
     ipcMain.handle('player-template:restore', async (event, { snapshot }) => {
+        let lease = null;
         try {
             if (!snapshot || !snapshot.storyTitle) return { success: false, message: 'Snapshot tidak valid.' };
             const targetDir = _playerCodeTarget(snapshot.storyTitle, snapshot.chapter);
             if (!targetDir) return { success: false, message: 'Path tidak valid.' };
+            const extTargetDir = path.join(targetDir, 'extensions');
+            const held = novelScope.hold('Penerapan template tidak dibatalkan', _codeWriteScope(snapshot.storyTitle,
+                snapshot.chapter, targetDir, ['player.html', 'theme.css', 'vocab-ui.json']
+                    .map(file => path.join(targetDir, file)), [extTargetDir]));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
 
             const restore = (file, content) => {
                 const p = path.join(targetDir, file);
@@ -2758,12 +3234,14 @@ function registerHandlers(deps) {
             // dibatalkan (undo yang tak tuntas = keadaan yang tak pernah ada).
             (snapshot.newExtensions || []).forEach((f) => {
                 if (!/^[\w.-]+\.js$/.test(String(f))) return;   // nama berkas polos saja
-                const p = path.join(targetDir, 'extensions', f);
+                const p = path.join(extTargetDir, f);
                 if (fs.existsSync(p)) fs.unlinkSync(p);
             });
             return { success: true };
         } catch (error) {
             return { success: false, message: error.message };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -2796,43 +3274,331 @@ function registerHandlers(deps) {
     ipcMain.handle('get-script-content', async (event, payload = {}) => {
         try {
             const { storyTitle, chapterName } = payload || {};
-            const safeStoryTitle = validatePathComponent(storyTitle, 'Nama novel');
-            const safeChapterName = validatePathComponent(chapterName, 'Nama chapter');
-            const scriptPath = resolvePathWithinRoot(
-                visualNovelsDirectory,
-                safeStoryTitle,
-                safeChapterName,
-                'script.json'
-            );
-            if (fs.existsSync(scriptPath)) {
-                const content = fs.readFileSync(scriptPath, 'utf-8');
-                const data = normalizeScript(JSON.parse(content));
-                return { success: true, data };
-            } else {
-                return { success: true, data: [] };
+            const blocked = _chapterReadable(storyTitle, chapterName);
+            if (blocked) return blocked;
+            const scriptPath = resolveChapterFile(storyTitle, chapterName, 'script.json');
+            // Satu pembacaan untuk isi DAN revisi. Dulu berkasnya dibuka dua kali,
+            // dan editor bisa pulang membawa isi versi lama beserta revisi versi
+            // baru: gerbang simpan lalu melihat revisi yang cocok dan meloloskan
+            // payload yang lahir dari isi yang sudah tidak ada lagi.
+            const dokumen = _bacaDokumen(scriptPath);
+            if (!dokumen.ada) {
+                return { success: true, data: [], issues: [], revision: null };
             }
+            const revision = dokumen.revision;
+            const mentah = JSON.parse(dokumen.bytes.toString('utf8'));
+
+            // Root yang rusak DULU lolos jadi [] lewat normalizeScript(), dan itu
+            // jalur kehilangan naskah yang paling sunyi di aplikasi ini: editor
+            // menerima array kosong, menampilkannya sebagai "chapter memang kosong",
+            // memasang latch bahwa isinya termuat, lalu satu klik Simpan menimpa
+            // berkas aslinya dengan []. Menolak di sini membuat editor masuk ke layar
+            // error, yang memang sudah menyembunyikan tombol Simpan.
+            const pemeriksaan = validateScript(mentah);
+            const rusakDiAkar = pemeriksaan.issues.find(masalah => masalah.code === 'ROOT_BUKAN_ARRAY');
+            if (rusakDiAkar) {
+                return {
+                    success: false, message: rusakDiAkar.message,
+                    issues: pemeriksaan.issues, revision
+                };
+            }
+
+            // Masalah per-entri TIDAK menghalangi pembukaan chapter: kreator justru
+            // butuh membukanya untuk memperbaiki. Yang wajib adalah ia diberi tahu,
+            // karena sebagian di antaranya (syarat yang tidak terbaca) memang hilang
+            // begitu naskahnya disimpan ulang dari editor.
+            return { success: true, data: normalizeScript(mentah), issues: pemeriksaan.issues, revision };
         } catch (error) {
             console.error('[NovelCRUD] Gagal membaca script.json:', error);
             return { success: false, message: error.message };
         }
     });
 
+    // Kode masalah yang buktinya DIBUANG normalisasi sebelum editor melihatnya.
+    //
+    // Ini yang membuat peringatan saat membuka tidak cukup. Editor menerima naskah
+    // yang sudah dinormalisasi, jadi payload yang dikirimnya kembali tidak lagi
+    // memuat syarat yang rusak. Gerbang tulis memeriksa payload, tidak menemukan
+    // apa-apa, lalu menyimpan: membuka lalu menyimpan chapter berubah menjadi
+    // perintah menghapus syarat itu, padahal kreator tidak pernah memutuskannya.
+    //
+    // Karena itu berkas di disk ikut diperiksa sebelum ditimpa. Selama syaratnya
+    // masih tidak terbaca di sana, chapter itu tidak bisa disimpan dari editor sama
+    // sekali. Terdengar keras, tapi alternatifnya adalah kehilangan yang senyap,
+    // dan editor memang tidak punya cara menampilkan syarat yang tidak bisa dibaca.
+    // Revisi dokumen = sidik jari isi berkas apa adanya.
+    //
+    // Menahan save selama berkasnya masih rusak cuma menutup separuh jalur
+    // pemulihan. Separuh sisanya: sesudah kreator memperbaiki script.json, jendela
+    // editor yang masih memegang isi LAMA belum tahu apa-apa, dan satu klik Simpan
+    // dari sana menimpa hasil perbaikan yang baru saja dibuat.
+    //
+    // Yang dijaga di sini sebenarnya lebih luas dari itu. Setiap perubahan dari luar
+    // editor punya lubang yang sama: jendela editor kedua, penyuntingan lewat editor
+    // teks, atau berpindah branch git. Karena itu jawabannya bukan pemeriksaan
+    // khusus syarat rusak, melainkan kontrak biasa: payload menyebut versi apa yang
+    // dibacanya, dan penulisan ditolak kalau versi itu bukan lagi yang ada di disk.
+    function _revisiIsi(bytes) {
+        return crypto.createHash('sha256')
+            .update(Buffer.isBuffer(bytes) ? bytes : Buffer.from(String(bytes), 'utf8'))
+            .digest('hex');
+    }
+
+    /**
+     * Satu pembacaan, satu jawaban: byte, revisinya, dan keberadaannya.
+     *
+     * Isi dan revisi WAJIB berasal dari Buffer yang sama. Membaca dua kali (sekali
+     * untuk isi, sekali untuk hash) membuka jendela tempat berkasnya berubah di
+     * antaranya, dan sesudah itu editor memegang isi versi lama dengan revisi
+     * versi baru. Payload yang lahir dari situ lolos gerbang revisi dengan mulus,
+     * lalu menimpa perubahan yang tidak pernah dilihat siapa pun.
+     *
+     * Kegagalan membaca BUKAN "berkasnya belum ada". Hanya ENOENT yang berarti
+     * belum ada; sisanya dilempar supaya handler menjawab gagal, bukan menjawab
+     * `revision: null` yang akan dibaca editor sebagai izin membuat berkas baru.
+     */
+    function _bacaDokumen(berkas) {
+        let bytes;
+        try {
+            bytes = fs.readFileSync(berkas);
+        } catch (error) {
+            if (error && error.code === 'ENOENT') {
+                return { ada: false, bytes: null, revision: null };
+            }
+            throw error;
+        }
+        return { ada: true, bytes, revision: _revisiIsi(bytes) };
+    }
+
+    function _bentukRevisiTidakSah(nilai) {
+        if (nilai === null || nilai === undefined) return false;
+        return typeof nilai !== 'string' || nilai === '';
+    }
+
+    const PESAN_REVISI = {
+        REVISI_TIDAK_DISERTAKAN: 'permintaannya tidak menyebut versi dokumen yang sedang ' +
+            'disunting. Muat ulang dulu, lalu ulangi.',
+        REVISI_TIDAK_SAH: 'versi dokumen yang disebut permintaannya tidak dapat dibaca. ' +
+            'Muat ulang dulu, lalu ulangi.',
+        DOKUMEN_SUDAH_ADA: 'berkasnya sudah dibuat penulis lain sesudah editor ini membacanya. ' +
+            'Muat ulang dulu supaya isinya tidak tertimpa.',
+        REVISI_BERUBAH: 'berkasnya sudah berubah di luar editor sejak dokumen ini dibuka. ' +
+            'Muat ulang dulu, lalu ulangi suntinganmu, supaya perubahan yang ada di disk ' +
+            'tidak tertimpa.'
+    };
+
+    /**
+     * Gerbang revisi untuk SATU berkas.
+     *
+     * Tiga keadaan yang harus dibedakan, dan menyamakan dua di antaranya adalah
+     * cara paling gampang kehilangan tulisan orang lain:
+     *
+     *   - field tidak disebut sama sekali: pemanggil tidak ikut kontrak ini,
+     *   - `null`: pemanggil menyatakan berkasnya BELUM ADA saat ia membaca,
+     *   - sidik jari: pemanggil menyebut versi yang benar-benar dibacanya.
+     *
+     * Tidak ada jalan "revisi tidak disebut, berarti pakai revisi terbaru". Itu
+     * memberi payload basi izin yang baru saja diambil dari disk, yang persis
+     * kebalikan dari gunanya gerbang ini. Field yang hilang cuma ditoleransi
+     * ketika memang tidak ada yang bisa ditimpa.
+     *
+     * Bentuknya diperiksa sebagai SYARAT, bukan "kalau kebetulan berupa teks".
+     * Pemeriksaan yang cuma menggigit saat tipenya benar akan meloloskan angka,
+     * objek, dan field yang hilang, yaitu justru kiriman yang paling tidak bisa
+     * dipercaya.
+     */
+    function _masalahRevisi(diminta, revisiDisk, opsi = {}) {
+        const field = opsi.field || 'baseRevision';
+        const nama = opsi.nama || 'dokumen ini';
+        const kodeBerubah = opsi.kodeBerubah || 'REVISI_BERUBAH';
+        const buat = (code, pesan) => ({ severity: 'error', code, field, message: pesan });
+
+        if (diminta === undefined) {
+            if (revisiDisk === null) return null;
+            return buat('REVISI_TIDAK_DISERTAKAN',
+                'Permintaan tidak menyebut versi ' + nama + ' yang dibacanya.');
+        }
+        if (_bentukRevisiTidakSah(diminta)) {
+            return buat('REVISI_TIDAK_SAH',
+                'Versi ' + nama + ' yang disebut permintaan bukan sidik jari yang dapat dibaca.');
+        }
+        if (diminta === null) {
+            if (revisiDisk === null) return null;
+            return buat('DOKUMEN_SUDAH_ADA',
+                'Permintaan disusun dengan anggapan ' + nama + ' belum ada, padahal sekarang ada.');
+        }
+        // Berkas yang LENYAP ikut tertangkap di sini: `null` bukan sidik jari yang
+        // disebut pemanggil, jadi ia tetap perubahan di luar editor.
+        if (diminta !== revisiDisk) {
+            return buat(kodeBerubah,
+                'Versi ' + nama + ' yang dibaca editor bukan lagi versi yang ada di disk.');
+        }
+        return null;
+    }
+
+    function _tolakRevisi(awalan, masalah) {
+        const lanjutan = PESAN_REVISI[masalah.code] || masalah.message;
+        return { success: false, message: awalan + ' karena ' + lanjutan, issues: [masalah] };
+    }
+
+    /**
+     * Jalankan bagian yang bergantung pada disk di dalam SATU kepemilikan operasi
+     * atas chapter yang dituju.
+     *
+     * Yang dijaga bukan cuma dua penulis yang kebetulan bersamaan. Di dalam satu
+     * kepemilikan inilah pemeriksaan transaksi tertunda, pemeriksaan revisi,
+     * validasi yang membaca disk, penulisan, dan penyusunan respons terjadi tanpa
+     * jeda antrean: begitu ada `await` di antara pemeriksaan revisi dan penulisan,
+     * yang diperiksa bukan lagi keadaan yang ditulisi.
+     *
+     * Kepemilikannya memakai identitas FISIK chapter, jadi dua ejaan path yang
+     * menunjuk folder yang sama (junction, symlink, nama pendek 8.3) berbagi
+     * penahan yang sama. Chapter yang berbeda berjalan sendiri-sendiri.
+     */
+    function _dalamKepemilikanChapter(storyTitle, chapterName, awalanTolak, kerja) {
+        let chapterDir;
+        try {
+            chapterDir = resolveChapterDir(storyTitle, chapterName);
+        } catch (error) {
+            return { success: false, message: error.message,
+                issues: [{ severity: 'error', code: 'LOKASI_CHAPTER_TIDAK_SAH',
+                    message: error.message }] };
+        }
+
+        const chapterKey = chapterCoordinator.chapterKey(chapterDir);
+        const izin = chapterCoordinator.acquire(chapterKey);
+        if (!izin) {
+            return { success: false,
+                message: awalanTolak + ' karena chapter ini sedang dipakai operasi lain di ' +
+                    'aplikasi ini. Tunggu operasi itu selesai lalu ulangi.',
+                issues: [{ severity: 'error', code: 'CHAPTER_SEDANG_DIPAKAI',
+                    message: 'Chapter sedang dipegang operasi lain pada layanan yang sama.' }] };
+        }
+        try {
+            const tertunda = chapterCoordinator.pendingFor(chapterKey);
+            // "Keadaannya tidak dapat dipastikan" bukan izin menulis. Transaksi
+            // yang pemiliknya belum terbaca bisa saja milik chapter ini, dan
+            // menulis di atasnya membuat backup-nya kehilangan arti.
+            if (!tertunda.ok) {
+                return { success: false,
+                    message: awalanTolak + ' karena keadaan transaksi chapter ini tidak dapat ' +
+                        'dipastikan, jadi penulisan ditahan sampai keadaannya diketahui.',
+                    issues: tertunda.issues.concat([{ severity: 'error',
+                        code: 'ARTEFAK_TIDAK_DAPAT_DIPERIKSA',
+                        message: 'Keadaan transaksi chapter ini tidak dapat dipastikan.' }]) };
+            }
+            if (tertunda.blocking.length > 0) {
+                const daftar = tertunda.blocking.map(item => item.transactionId).join(', ');
+                return { success: false,
+                    message: awalanTolak + ' karena chapter ini masih menunggu pemulihan ' +
+                        'transaksi yang belum selesai (' + daftar + '). Selesaikan pemulihannya dulu.',
+                    issues: [{ severity: 'error', code: 'CHAPTER_MENUNGGU_RECOVERY',
+                        message: 'Chapter menunggu pemulihan transaksi: ' + daftar + '.',
+                        pending: tertunda.blocking.map(item => item.transactionId) }] };
+            }
+
+            const hasil = kerja({ chapterDir, chapterKey });
+            // Kepemilikannya dilepas oleh `finally` di bawah, jadi pekerjaan yang
+            // menunda dirinya sendiri akan berjalan SESUDAH kunci lepas dan
+            // sesudah pemeriksaan di atas basi. Ditolak keras, bukan dibiarkan
+            // jadi bug yang cuma muncul saat dua penulis kebetulan bertemu.
+            if (hasil && typeof hasil.then === 'function') {
+                throw new TypeError('Pekerjaan di dalam kepemilikan chapter harus sinkron.');
+            }
+            return hasil;
+        } finally {
+            izin.release();
+        }
+    }
+
+    const KODE_HILANG_SAAT_NORMALISASI = [
+        'KONDISI_TIDAK_TERBACA', 'KONDISI_KOSONG', 'KOMBINATOR_KOSONG',
+        'KONDISI_TANPA_VARIABEL', 'OPERATOR_KONDISI_TIDAK_DIKENAL',
+        'OPERAND_KONDISI_TIDAK_SESUAI'
+    ];
+
+    // Dokumen yang sudah dibaca dioper masuk, bukan dibuka lagi dari path-nya.
+    // Yang diperiksa harus versi yang SAMA dengan yang baru saja diloloskan
+    // gerbang revisi; membacanya ulang berarti memeriksa berkas yang mungkin
+    // sudah bukan itu lagi.
+    function _masalahYangTakTerbawaEditor(dokumen) {
+        if (!dokumen || !dokumen.ada) return [];
+        let mentah;
+        try {
+            mentah = JSON.parse(dokumen.bytes.toString('utf8'));
+        } catch (error) {
+            // Berkas yang tidak bisa diparse tidak mungkin sedang dipegang editor,
+            // jadi gerbang payload saja sudah cukup untuk kasus itu.
+            return [];
+        }
+        return validateScript(mentah).issues.filter(masalah =>
+            masalah.severity === 'error' && KODE_HILANG_SAAT_NORMALISASI.includes(masalah.code));
+    }
+
     // ---- Simpan script content ----
     ipcMain.handle('save-script-content', async (event, payload = {}) => {
         try {
-            const { storyTitle, chapterName, scriptContent } = payload || {};
-            const safeStoryTitle = validatePathComponent(storyTitle, 'Nama novel');
-            const safeChapterName = validatePathComponent(chapterName, 'Nama chapter');
-            const scriptPath = resolvePathWithinRoot(
-                visualNovelsDirectory,
-                safeStoryTitle,
-                safeChapterName,
-                'script.json'
-            );
-            const normalizedContent = normalizeScript(scriptContent);
-            const content = JSON.stringify(normalizedContent, null, 2);
-            atomicWriteFileSync(scriptPath, content, { encoding: 'utf8' });
-            return { success: true, message: 'Skrip berhasil disimpan!' };
+            const { storyTitle, chapterName, scriptContent, baseRevision } = payload || {};
+            const scriptPath = resolveChapterFile(storyTitle, chapterName, 'script.json');
+            // Gerbang tulis. normalizeScript() merapikan tanpa pernah mengeluh, jadi
+            // payload yang tidak dimengerti berubah jadi berkas yang isinya berkurang.
+            // Diperiksa lebih dulu supaya berkas lama tetap utuh byte per byte kalau
+            // ada yang salah, dan kreator dapat alasannya, bukan sekadar kegagalan.
+            const pemeriksaan = validateScript(scriptContent);
+            if (!pemeriksaan.valid) {
+                const kesalahan = pemeriksaan.issues.filter(masalah => masalah.severity === 'error');
+                return {
+                    success: false,
+                    message: 'Skrip tidak disimpan karena ada ' + kesalahan.length + ' masalah: ' +
+                        kesalahan.slice(0, 3).map(masalah => masalah.message).join(' ') +
+                        (kesalahan.length > 3 ? ' ...' : ''),
+                    issues: pemeriksaan.issues
+                };
+            }
+
+            // Mulai di sini semuanya bergantung pada disk, jadi semuanya masuk ke
+            // dalam satu kepemilikan operasi: transaksi tertunda, revisi, syarat
+            // yang tidak terbaca, penulisan, dan revisi yang dikembalikan.
+            return _dalamKepemilikanChapter(storyTitle, chapterName, 'Skrip tidak disimpan', () => {
+                const dokumen = _bacaDokumen(scriptPath);
+
+                // Diperiksa SEBELUM gerbang syarat di bawah: kalau berkasnya sudah
+                // berubah di luar editor, "muat ulang dulu" adalah jawaban yang
+                // benar, apa pun isi versi barunya.
+                const masalahRevisi = _masalahRevisi(baseRevision, dokumen.revision,
+                    { nama: 'naskah chapter ini' });
+                if (masalahRevisi) return _tolakRevisi('Skrip tidak disimpan', masalahRevisi);
+
+                const belumTerselesaikan = _masalahYangTakTerbawaEditor(dokumen);
+                if (belumTerselesaikan.length > 0) {
+                    return {
+                        success: false,
+                        message: 'Skrip tidak disimpan. Chapter ini masih memuat syarat yang tidak dapat ' +
+                            'dibaca, dan editor tidak dapat menampilkannya, sehingga menyimpan dari sini ' +
+                            'akan menghapusnya. Perbaiki atau hapus syaratnya langsung di script.json: ' +
+                            belumTerselesaikan.map(masalah => masalah.message).join(' '),
+                        issues: belumTerselesaikan
+                    };
+                }
+
+                const normalizedContent = normalizeScript(scriptContent);
+                const content = JSON.stringify(normalizedContent, null, 2);
+                atomicWriteFileSync(scriptPath, content, { encoding: 'utf8' });
+                return {
+                    success: true,
+                    message: 'Skrip berhasil disimpan!',
+                    issues: pemeriksaan.issues,
+                    // Editor memakainya sebagai baseRevision berikutnya, supaya menyimpan
+                    // dua kali berturut-turut tidak menuntut muat ulang di antaranya.
+                    //
+                    // Dihitung dari byte yang BARUSAN ditulis, bukan dari pembacaan
+                    // ulang. Kalau penulis lain menimpa berkasnya sepersekian detik
+                    // sesudah ini, membaca ulang akan menyerahkan revisi milik dia
+                    // kepada editor ini, dan simpan berikutnya menimpa tulisannya
+                    // tanpa satu pun peringatan.
+                    revision: _revisiIsi(content)
+                };
+            });
         } catch (error) {
             console.error('[NovelCRUD] Gagal menyimpan script.json:', error);
             return { success: false, message: error.message };
@@ -2873,30 +3639,24 @@ function registerHandlers(deps) {
     }
 
     function _chapterScriptPath(storyTitle, chapterName, lang) {
-        const safeStoryTitle = validatePathComponent(storyTitle, 'Nama novel');
-        const safeChapterName = validatePathComponent(chapterName, 'Nama chapter');
         const safeLanguage = _validateI18nLanguage(lang, true);
         const filename = safeLanguage ? `script.${safeLanguage}.json` : 'script.json';
-        return resolvePathWithinRoot(
-            visualNovelsDirectory,
-            safeStoryTitle,
-            safeChapterName,
-            filename
-        );
+        return resolveChapterFile(storyTitle, chapterName, filename);
     }
 
     function _chapterTranslationDirectory(storyTitle, chapterName) {
-        const safeStoryTitle = validatePathComponent(storyTitle, 'Nama novel');
-        const safeChapterName = validatePathComponent(chapterName, 'Nama chapter');
-        return resolvePathWithinRoot(visualNovelsDirectory, safeStoryTitle, safeChapterName);
+        return resolveChapterDir(storyTitle, chapterName);
     }
 
-    // lintScriptParity() = module-level (di-export & diuji unit), dipakai di sini.
+    // lintScriptParity()/lintTranslationFields() tinggal di translation-parity.js,
+    // di-require di atas dan tetap diekspor dari berkas ini.
 
     // Daftar bahasa terjemahan yang ada untuk sebuah chapter.
     ipcMain.handle('i18n:list-languages', async (event, payload = {}) => {
         try {
             const { storyTitle, chapterName } = payload || {};
+            const blocked = _chapterReadable(storyTitle, chapterName);
+            if (blocked) return blocked;
             const dir = _chapterTranslationDirectory(storyTitle, chapterName);
             if (!fs.existsSync(path.join(dir, 'script.json'))) {
                 return { success: false, message: 'Chapter belum punya script.json.' };
@@ -2914,20 +3674,42 @@ function registerHandlers(deps) {
     ipcMain.handle('i18n:get-translation', async (event, payload = {}) => {
         try {
             const { storyTitle, chapterName, lang } = payload || {};
+            const blocked = _chapterReadable(storyTitle, chapterName);
+            if (blocked) return blocked;
             const basePath = _chapterScriptPath(storyTitle, chapterName, null);
-            if (!fs.existsSync(basePath)) return { success: false, message: 'script.json tidak ditemukan.' };
-            const base = JSON.parse(fs.readFileSync(basePath, 'utf-8'));
+            const sumber = _bacaDokumen(basePath);
+            if (!sumber.ada) return { success: false, message: 'script.json tidak ditemukan.' };
+            const base = JSON.parse(sumber.bytes.toString('utf8'));
             let translation = null;
             let parityErrors = [];
+            // `null` di sini berarti satu hal saja: berkas bahasanya memang belum
+            // ada. Kegagalan membaca tidak pernah sampai ke sini, karena
+            // _bacaDokumen() melemparkannya dan handler menjawab gagal. Editor
+            // membaca `null` sebagai "boleh membuat", jadi menyamakan kedua keadaan
+            // itu berarti mengizinkan pembuatan berkas di atas berkas yang
+            // sebenarnya ada tapi tidak terbaca.
+            let revision = null;
             const safeLanguage = _validateI18nLanguage(lang, true);
             if (safeLanguage) {
                 const tp = _chapterScriptPath(storyTitle, chapterName, safeLanguage);
-                if (fs.existsSync(tp)) {
-                    translation = JSON.parse(fs.readFileSync(tp, 'utf-8'));
-                    parityErrors = lintScriptParity(base, translation);
+                const dokumen = _bacaDokumen(tp);
+                if (dokumen.ada) {
+                    translation = JSON.parse(dokumen.bytes.toString('utf8'));
+                    revision = dokumen.revision;
+                    // Dua pemeriksaan, dua pertanyaan berbeda: parity menanyakan apakah
+                    // strukturnya masih sejajar, allowlist menanyakan apakah ada yang
+                    // diubah di luar teks. Keduanya dipulihkan oleh satu kali simpan
+                    // dari editor ini, karena editor membangun ulang dari dasar.
+                    parityErrors = lintScriptParity(base, translation)
+                        .concat(lintTranslationFields(base, translation));
                 }
             }
-            return { success: true, base, translation, parityErrors };
+            // Dua revisi, karena payload terjemahan lahir dari DUA dokumen. Editor
+            // yang cuma menjejaki berkas bahasanya akan mengirim naskah yang
+            // dirakit dari sumber yang sudah berubah, dan struktur yang kebetulan
+            // masih sejajar membuatnya lolos parity tanpa satu pun keluhan.
+            return { success: true, base, translation, parityErrors,
+                sourceRevision: sumber.revision, revision };
         } catch (error) {
             return { success: false, message: error.message };
         }
@@ -2937,19 +3719,73 @@ function registerHandlers(deps) {
     // override teks) → dijamin sejajar; tetap di-lint sbagai jaring pengaman.
     ipcMain.handle('i18n:save-translation', async (event, payload = {}) => {
         try {
-            const { storyTitle, chapterName, lang, scriptContent } = payload || {};
+            const { storyTitle, chapterName, lang, scriptContent, baseRevision, sourceRevision } = payload || {};
             const safeLanguage = _validateI18nLanguage(lang);
             const basePath = _chapterScriptPath(storyTitle, chapterName, null);
-            if (!fs.existsSync(basePath)) return { success: false, message: 'script.json dasar tidak ditemukan.' };
-            const base = JSON.parse(fs.readFileSync(basePath, 'utf-8'));
-            const errors = lintScriptParity(base, scriptContent);
-            if (errors.length > 0) {
-                return { success: false, message: 'Terjemahan tidak sejajar dengan dasar:\n• ' + errors.join('\n• '), parityErrors: errors };
+            // Struktur diperiksa LEBIH DULU. Perbandingan parity dan allowlist
+            // keduanya menelusuri entri dan opsi sebagai objek, jadi keduanya
+            // melewati begitu saja opsi yang bukan objek. Payload `choices: [null]`
+            // dulu lolos dengan jumlah opsi yang sama persis, tersimpan, lalu
+            // meledak di normalizeScript() yang dipakai loader runtime: novelnya
+            // gagal dimuat dalam bahasa itu.
+            //
+            // Ia juga tidak menyentuh disk, jadi payload yang memang tidak bisa
+            // dipakai ditolak tanpa perlu mengambil kepemilikan chapter.
+            const strukturTerjemahan = validateScript(scriptContent);
+            if (!strukturTerjemahan.valid) {
+                const kesalahan = strukturTerjemahan.issues.filter(m => m.severity === 'error');
+                return {
+                    success: false,
+                    message: 'Terjemahan tidak disimpan karena strukturnya bermasalah: ' +
+                        kesalahan.slice(0, 3).map(m => m.message).join(' ') +
+                        (kesalahan.length > 3 ? ' ...' : ''),
+                    parityErrors: kesalahan.map(m => m.message),
+                    issues: strukturTerjemahan.issues
+                };
             }
-            const tp = _chapterScriptPath(storyTitle, chapterName, safeLanguage);
-            atomicWriteFileSync(tp, JSON.stringify(scriptContent, null, 2), { encoding: 'utf8' });
-            console.log(`[NovelCRUD] Terjemahan disimpan: ${chapterName}/script.${safeLanguage}.json`);
-            return { success: true, message: `Terjemahan "${safeLanguage}" tersimpan (${scriptContent.length} entri).` };
+
+            return _dalamKepemilikanChapter(storyTitle, chapterName, 'Terjemahan tidak disimpan', () => {
+                const sumber = _bacaDokumen(basePath);
+                if (!sumber.ada) return { success: false, message: 'script.json dasar tidak ditemukan.' };
+
+                const tp = _chapterScriptPath(storyTitle, chapterName, safeLanguage);
+                const dokumen = _bacaDokumen(tp);
+
+                // Berkas bahasanya lebih dulu: itu byte yang akan ditimpa.
+                const masalahBahasa = _masalahRevisi(baseRevision, dokumen.revision,
+                    { nama: 'berkas terjemahan "' + safeLanguage + '"' });
+                if (masalahBahasa) return _tolakRevisi('Terjemahan tidak disimpan', masalahBahasa);
+
+                // Lalu sumbernya. Memeriksa berkas bahasa saja tidak cukup: sumber
+                // bisa berubah selagi berkas bahasanya utuh, dan payload ini
+                // dirakit dari sumber yang lama. Kalau yang berubah cuma teksnya,
+                // strukturnya masih sejajar dan parity meloloskannya dengan mulus,
+                // lalu terjemahan mendarat di baris yang isinya sudah lain.
+                const masalahSumber = _masalahRevisi(sourceRevision, sumber.revision, {
+                    nama: 'naskah sumber', field: 'sourceRevision',
+                    kodeBerubah: 'REVISI_SUMBER_BERUBAH'
+                });
+                if (masalahSumber) return _tolakRevisi('Terjemahan tidak disimpan', masalahSumber);
+
+                // Parity diuji terhadap sumber yang BARUSAN dibaca di dalam
+                // kepemilikan ini, bukan terhadap salinan yang diambil sebelumnya.
+                const base = JSON.parse(sumber.bytes.toString('utf8'));
+                const errors = lintScriptParity(base, scriptContent)
+                    .concat(lintTranslationFields(base, scriptContent));
+                if (errors.length > 0) {
+                    return { success: false, message: 'Terjemahan tidak sejajar dengan dasar:\n• ' + errors.join('\n• '), parityErrors: errors };
+                }
+
+                const isi = JSON.stringify(scriptContent, null, 2);
+                atomicWriteFileSync(tp, isi, { encoding: 'utf8' });
+                console.log(`[NovelCRUD] Terjemahan disimpan: ${chapterName}/script.${safeLanguage}.json`);
+                return {
+                    success: true,
+                    message: `Terjemahan "${safeLanguage}" tersimpan (${scriptContent.length} entri).`,
+                    revision: _revisiIsi(isi),
+                    sourceRevision: sumber.revision
+                };
+            });
         } catch (error) {
             return { success: false, message: `Gagal menyimpan terjemahan: ${error.message}` };
         }
@@ -2957,11 +3793,46 @@ function registerHandlers(deps) {
 
     ipcMain.handle('i18n:delete-translation', async (event, payload = {}) => {
         try {
-            const { storyTitle, chapterName, lang } = payload || {};
+            const { storyTitle, chapterName, lang, baseRevision } = payload || {};
             const safeLanguage = _validateI18nLanguage(lang);
             const tp = _chapterScriptPath(storyTitle, chapterName, safeLanguage);
-            if (fs.existsSync(tp)) fs.unlinkSync(tp);
-            return { success: true, message: `Terjemahan "${safeLanguage}" dihapus.` };
+
+            // Revisi SUMBER sengaja tidak diminta di sini. Delete tidak merakit
+            // apa pun dari naskah sumber, jadi sumber yang berubah tidak membuat
+            // permintaan ini salah sasaran; yang harus benar cuma berkas yang
+            // dihapus. Kebijakan itu memang berbeda dari save, dan bedanya
+            // disengaja, bukan kelalaian.
+            return _dalamKepemilikanChapter(storyTitle, chapterName, 'Bahasa tidak dihapus', () => {
+                if (_bentukRevisiTidakSah(baseRevision)) {
+                    return _tolakRevisi('Bahasa tidak dihapus', {
+                        severity: 'error', code: 'REVISI_TIDAK_SAH', field: 'baseRevision',
+                        message: 'Versi berkas terjemahan yang disebut permintaan bukan sidik ' +
+                            'jari yang dapat dibaca.'
+                    });
+                }
+
+                const dokumen = _bacaDokumen(tp);
+                if (!dokumen.ada) {
+                    // Permintaan yang diulang, bukan kegagalan: yang diminta hilang
+                    // memang sudah hilang. Ini TIDAK sama dengan berkas baru yang
+                    // lahir kembali di path yang sama, karena berkas seperti itu ada
+                    // di disk dan revisinya tidak akan cocok di bawah.
+                    return {
+                        success: true, deleted: false, alreadyAbsent: true,
+                        message: `Terjemahan "${safeLanguage}" memang sudah tidak ada.`
+                    };
+                }
+
+                const masalah = _masalahRevisi(baseRevision, dokumen.revision,
+                    { nama: 'berkas terjemahan "' + safeLanguage + '"' });
+                if (masalah) return _tolakRevisi('Bahasa tidak dihapus', masalah);
+
+                fs.unlinkSync(tp);
+                return {
+                    success: true, deleted: true, alreadyAbsent: false,
+                    message: `Terjemahan "${safeLanguage}" dihapus.`
+                };
+            });
         } catch (error) {
             return { success: false, message: error.message };
         }
@@ -3188,28 +4059,8 @@ function _peranEngine(role) {
     };
 }
 
-function lintScriptParity(base, trans) {
-    const errors = [];
-    if (!Array.isArray(trans)) { errors.push('File terjemahan bukan array JSON.'); return errors; }
-    if (!Array.isArray(base)) { errors.push('Script dasar bukan array JSON.'); return errors; }
-    if (base.length !== trans.length) {
-        errors.push(`Jumlah entri beda: dasar ${base.length}, terjemahan ${trans.length}.`);
-    }
-    const n = Math.min(base.length, trans.length);
-    for (let i = 0; i < n; i++) {
-        const b = base[i] || {}, t = trans[i] || {};
-        if (b.type !== t.type) {
-            errors.push(`Entri #${i}: tipe beda (dasar "${b.type}", terjemahan "${t.type}").`);
-        }
-        if (Array.isArray(b.choices)) {
-            const bl = b.choices.length;
-            const tl = Array.isArray(t.choices) ? t.choices.length : 0;
-            if (bl !== tl) errors.push(`Entri #${i}: jumlah opsi choice beda (dasar ${bl}, terjemahan ${tl}).`);
-        }
-    }
-    return errors;
-}
 
 module.exports = { registerHandlers, scaffoldChapterPlayer, buildStarterScript, lintScriptParity,
+    lintTranslationFields, getProfileMediaWithFallback,
     _petaElemenPeran, _peranEngine, _namaSceneDi, _namaSceneEngine, _bacaBerkasScene, _bacaSceneTemplate,
     _capSceneEngine, _bacaCapAmbilAlih };

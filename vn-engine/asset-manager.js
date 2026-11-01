@@ -5,9 +5,9 @@
 
 const path = require('path');
 const fs = require('fs');
-const { dialog } = require('electron');
 const { validatePathComponent, resolvePathWithinRoot } = require('./path-utils');
 const { atomicWriteFileSync } = require('./atomic-writer');
+const { createNovelWriteScope } = require('./novel-write-scope');
 
 const IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
 const AUDIO_EXTS = ['.mp3', '.ogg', '.wav', '.m4a'];
@@ -22,9 +22,21 @@ const VIDEO_EXTS = ['.mp4', '.webm', '.ogv', '.mov', '.m4v'];
  * @param {object} deps.ipcMain - Electron ipcMain
  * @param {string} deps.visualNovelsDirectory - Path ke visual_novels
  * @param {function} deps.getMainWindow - Getter mainWindow
+ * @param {object} deps.chapterCoordinator - Koordinator perakitan engine (wajib)
+ * @param {object} [deps.dialog] - dialog Electron; test menyuntik tiruannya
  */
 function registerHandlers(deps) {
-    const { ipcMain, visualNovelsDirectory, getMainWindow } = deps;
+    const { ipcMain, visualNovelsDirectory, getMainWindow, chapterCoordinator } = deps;
+
+    // Tambah/ganti/hapus aset mengubah inventaris media novel, jadi ikut koordinator
+    // yang SAMA dengan writer naskah dan executor (VN-07 C3B). Tanpa koordinator,
+    // perakitan gagal di sini sebelum satu handler pun terpasang.
+    const writeScope = createNovelWriteScope({
+        coordinator: chapterCoordinator,
+        visualNovelsRoot: visualNovelsDirectory,
+        owner: 'asset-manager.registerHandlers'
+    });
+    const dialog = deps.dialog || require('electron').dialog;
 
     function resolveNovelPath(novelTitle) {
         return resolvePathWithinRoot(
@@ -78,6 +90,26 @@ function registerHandlers(deps) {
             ? validateAssetFilename(part)
             : validatePathComponent(part, 'Folder aset'));
         return resolvePathWithinRoot(resolveNovelPath(novelTitle), ...safeParts);
+    }
+
+    // Lock satu operasi aset: novel pemiliknya, ditambah folder tempat berkasnya
+    // ditulis atau dihapus. Folder itu disebut sendiri karena chapter yang berupa
+    // junction ke novel lain tidak tercakup lock novel ini (kontrak 10.8); folder di
+    // dalam novel cuma menumpang cakupan yang sama.
+    function assetScope(novelTitle, targetDir, targetFile) {
+        return {
+            novels: [resolveNovelPath(novelTitle)],
+            chapters: [targetDir],
+            files: targetFile ? [targetFile] : []
+        };
+    }
+
+    // open-file-dialog cuma mengenal nama berkas atau null, jadi alasan penolakan
+    // disampaikan lewat kotak pesan, sama seperti kegagalan salin yang sudah ada.
+    function refuseCopy(message) {
+        console.warn('[AssetManager] ' + message);
+        dialog.showErrorBox('Aset Tidak Disalin', message);
+        return null;
     }
 
     // ---- Aset global novel (root folder) ----
@@ -196,6 +228,12 @@ function registerHandlers(deps) {
     });
 
     // ---- Dialog pilih file + salin ke chapter ----
+    // Lock TIDAK dipegang selama dialog: kreator bisa membiarkannya terbuka berapa
+    // lama pun, dan selama itu writer lain harus tetap jalan. Gantinya, identitas
+    // fisik folder tujuan dipotret sebelum dialog lalu dicocokkan lagi sesudahnya.
+    // Nama yang sama belum tentu folder yang sama: novel atau chapter bisa di-rename
+    // lalu dibuat ulang dengan nama lama selama dialog terbuka, dan jawaban yang
+    // lahir untuk folder lama tidak boleh mendarat di penggantinya.
     ipcMain.handle('open-file-dialog', async (event, { fileType, storyTitle, chapterName }) => {
         let filters = [];
         if (fileType === 'image') {
@@ -208,7 +246,16 @@ function registerHandlers(deps) {
             filters = [{ name: 'Media (Gambar & Video)', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'webm', 'ogv', 'mov', 'm4v'] }];
         }
 
+        let lease = null;
         try {
+            const destDir = resolveAssetDirectory(storyTitle, chapterName);
+            const before = writeScope.locate('Aset tidak disalin', assetScope(storyTitle, destDir));
+            if (before.refusal) return refuseCopy(before.refusal.message);
+            // mkdir rekursif di bawah akan membuat ulang folder novel yang tidak ada.
+            if (!before.located.entries[0].owner.present) {
+                return refuseCopy('Aset tidak disalin karena folder novel tidak ditemukan.');
+            }
+
             const { canceled, filePaths } = await dialog.showOpenDialog({
                 properties: ['openFile'],
                 filters: filters
@@ -220,8 +267,17 @@ function registerHandlers(deps) {
 
             const sourcePath = filePaths[0];
             const filename = validateAssetFilename(path.basename(sourcePath));
-            const destDir = resolveAssetDirectory(storyTitle, chapterName);
             const destPath = resolvePathWithinRoot(destDir, filename);
+
+            const after = writeScope.locate('Aset tidak disalin', assetScope(storyTitle, destDir, destPath));
+            if (after.refusal) return refuseCopy(after.refusal.message);
+            if (!writeScope.sameOwners(before.located, after.located)) {
+                return refuseCopy('Aset tidak disalin karena folder novel atau chapter tujuannya berubah ' +
+                    'selama dialog pemilihan berkas terbuka. Pilih berkasnya lagi.');
+            }
+            const entered = writeScope.enter('Aset tidak disalin', after.located);
+            if (entered.refusal) return refuseCopy(entered.refusal.message);
+            lease = entered.lease;
 
             fs.mkdirSync(destDir, { recursive: true });
             atomicWriteFileSync(destPath, fs.readFileSync(sourcePath));
@@ -232,6 +288,8 @@ function registerHandlers(deps) {
             console.error('[AssetManager] Gagal menyalin aset:', error);
             dialog.showErrorBox('Error Menyalin Aset', `Terjadi kesalahan saat mencoba menyalin file. Pastikan Anda memiliki izin yang cukup.\n\nError: ${error.message}`);
             return null;
+        } finally {
+            if (lease) lease.release();
         }
     });
 
@@ -255,8 +313,13 @@ function registerHandlers(deps) {
 
     // ---- Ganti file aset (replace) ----
     ipcMain.handle('replace-asset-file', async (event, { novelTitle, relativePath, buffer }) => {
+        let lease = null;
         try {
             const assetPath = resolveAssetPath(novelTitle, relativePath);
+            const held = writeScope.hold('Aset tidak diganti',
+                assetScope(novelTitle, path.dirname(assetPath), assetPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
 
             if (!fs.existsSync(path.dirname(assetPath))) {
                 return { success: false, message: 'Direktori aset tidak ditemukan.' };
@@ -268,16 +331,16 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error(`[AssetManager] Gagal mengganti aset: ${error}`);
             return { success: false, message: `Gagal memperbarui aset: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Tambah file aset baru ----
     ipcMain.handle('add-asset-file', async (event, { novelTitle, chapterName, file }) => {
+        let lease = null;
         try {
             const destDir = resolveAssetDirectory(novelTitle, chapterName);
-            if (!fs.existsSync(destDir)) {
-                return { success: false, message: 'Direktori target aset tidak ditemukan.' };
-            }
 
             let newFileName;
             const extension = path.extname(validateAssetFilename(file.name));
@@ -296,6 +359,12 @@ function registerHandlers(deps) {
             }
 
             const destPath = resolvePathWithinRoot(destDir, newFileName);
+            const held = writeScope.hold('Aset tidak ditambahkan', assetScope(novelTitle, destDir, destPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
+            if (!fs.existsSync(destDir)) {
+                return { success: false, message: 'Direktori target aset tidak ditemukan.' };
+            }
             atomicWriteFileSync(destPath, Buffer.from(file.buffer));
 
             // Gambar root novel TIDAK lagi dicatat ke novel-meta.json: field
@@ -311,13 +380,20 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[AssetManager] Gagal menambah aset:', error);
             return { success: false, message: `Gagal menambah aset: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
     // ---- Hapus file aset ----
     ipcMain.handle('delete-asset-file', async (event, { novelTitle, relativePath }) => {
+        let lease = null;
         try {
             const assetPath = resolveAssetPath(novelTitle, relativePath);
+            const held = writeScope.hold('Aset tidak dihapus',
+                assetScope(novelTitle, path.dirname(assetPath), assetPath));
+            if (held.refusal) return held.refusal;
+            lease = held.lease;
 
             if (fs.existsSync(assetPath)) {
                 const deletedFileExt = path.extname(relativePath).toLowerCase();
@@ -339,8 +415,10 @@ function registerHandlers(deps) {
         } catch (error) {
             console.error('[AssetManager] Gagal menghapus aset:', error);
             return { success: false, message: `Gagal menghapus aset: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 }
 
-module.exports = { registerHandlers };
+module.exports = { registerHandlers, IMAGE_EXTS, AUDIO_EXTS, VIDEO_EXTS };

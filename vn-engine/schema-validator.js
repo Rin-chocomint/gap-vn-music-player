@@ -235,6 +235,251 @@ function normalizeScript(scriptArray) {
 }
 
 // =============================================
+// Pemeriksaan naskah
+//
+// Dipisah dari normalisasi dengan sengaja. normalizeScript() bertugas MERAPIKAN
+// dan karena itu ia diam saja terhadap apa pun yang tidak dimengertinya: root yang
+// bukan array jadi [], kondisi yang tak terbaca jadi hilang. Perilaku itu wajar
+// untuk sebuah normalizer, tapi berbahaya kalau hasilnya langsung ditulis ke disk,
+// karena "tidak dimengerti" berubah jadi "dihapus" tanpa satu pun pesan.
+//
+// validateScript() menjawab pertanyaan yang berbeda: apa yang akan hilang atau
+// berubah makna kalau dokumen ini diproses. Ia TIDAK memutasi input dan tidak
+// menulis apa pun. Pemanggilnya yang memutuskan mau menolak atau sekadar melapor.
+// =============================================
+
+/**
+ * @typedef {object} MasalahNaskah
+ * @property {'error'|'warning'} severity error menahan penulisan, warning hanya melapor
+ * @property {string} code kode stabil untuk dicocokkan program, bukan untuk dibaca pengguna
+ * @property {number} [index] posisi entri dalam array naskah
+ * @property {string} [field] nama field yang bermasalah
+ * @property {string} message kalimat untuk kreator, register pengguna
+ */
+
+/**
+ * Periksa satu dokumen naskah tanpa mengubahnya.
+ *
+ * Tipe entri yang tidak dikenal sengaja cuma warning. Naskah dari versi yang lebih
+ * baru harus tetap bisa dibuka dan disimpan ulang tanpa kehilangan isinya, dan
+ * menolaknya justru mengunci kreator dari naskahnya sendiri.
+ *
+ * @param {*} scriptArray isi script.json apa adanya
+ * @returns {{ valid: boolean, issues: MasalahNaskah[] }} valid=false bila ada severity error
+ */
+function validateScript(scriptArray) {
+    const issues = [];
+    const catat = (severity, code, message, extra) => {
+        issues.push(Object.assign({ severity, code, message }, extra || {}));
+    };
+
+    if (!Array.isArray(scriptArray)) {
+        catat('error', 'ROOT_BUKAN_ARRAY',
+            'Isi script.json harus berupa daftar entri (array), bukan ' + _sebutJenis(scriptArray) + '.');
+        return { valid: false, issues };
+    }
+
+    scriptArray.forEach((entri, index) => {
+        if (!entri || typeof entri !== 'object' || Array.isArray(entri)) {
+            catat('error', 'ENTRI_BUKAN_OBJEK',
+                'Entri nomor ' + index + ' bukan objek entri.', { index });
+            return;
+        }
+        if (typeof entri.type !== 'string' || !entri.type.trim()) {
+            catat('error', 'TIPE_HILANG',
+                'Entri nomor ' + index + ' tidak mempunyai type.', { index, field: 'type' });
+            return;
+        }
+        if (!VALID_ENTRY_TYPES.includes(entri.type)) {
+            catat('warning', 'TIPE_TIDAK_DIKENAL',
+                'Entri nomor ' + index + ' bertipe "' + entri.type + '" yang belum dikenal versi ini. ' +
+                'Isinya dipertahankan apa adanya.', { index, field: 'type' });
+        }
+
+        _periksaKondisi(entri.condition, catat, index, 'condition');
+
+        if (entri.type === 'set_var') {
+            // Bentuk lama `varName/varOp/varValue` dan alias operator seperti `+`
+            // masih ditangani normalizeScriptEntry(). Memeriksa field mentah begitu
+            // saja berarti gerbang tulis menolak naskah yang selama ini tersimpan
+            // baik-baik saja, dan itu kehilangan kemampuan lama, bukan perlindungan.
+            // Jadi yang diperiksa adalah bentuk SESUDAH kanonikalisasi, sementara
+            // kondisi tetap diperiksa mentah karena di situ normalisasi justru
+            // menghapus buktinya.
+            const namaVariabel = (typeof entri.name === 'string' && entri.name.trim())
+                ? entri.name
+                : entri.varName;
+            if (typeof namaVariabel !== 'string' || !namaVariabel.trim()) {
+                catat('error', 'SET_VAR_TANPA_NAMA',
+                    'Entri nomor ' + index + ' mengubah variabel tanpa menyebut namanya.',
+                    { index, field: 'name' });
+            }
+            const operatorMentah = entri.op !== undefined ? entri.op : entri.varOp;
+            if (operatorMentah !== undefined &&
+                !VALID_SET_VAR_OPS.includes(normalizeSetVarOp(operatorMentah))) {
+                catat('error', 'OPERATOR_SET_VAR_TIDAK_DIKENAL',
+                    'Entri nomor ' + index + ' memakai operator "' + operatorMentah + '" yang tidak dikenal.',
+                    { index, field: 'op' });
+            }
+        }
+
+        // Satu tipe, dua bentuk. `choice` dengan inputType 'text' adalah kotak isian
+        // bebas (mis. nama pemain): ia memang tidak punya daftar choices, dan runtime
+        // memperlakukannya sebagai entri linear. Menuntut choices di situ akan menolak
+        // naskah yang benar-benar sah.
+        if (entri.type === 'choice' && entri.inputType === 'text') {
+            if (typeof entri.variable !== 'string' || !entri.variable.trim()) {
+                catat('warning', 'ISIAN_TANPA_VARIABEL',
+                    'Entri nomor ' + index + ' meminta pemain mengetik sesuatu tetapi tidak menyebut ' +
+                    'variabel penampungnya, jadi yang diketik tidak akan tersimpan.',
+                    { index, field: 'variable' });
+            }
+        } else if (entri.type === 'choice') {
+            if (!Array.isArray(entri.choices)) {
+                catat('error', 'CHOICE_TANPA_DAFTAR',
+                    'Entri nomor ' + index + ' adalah pilihan tetapi tidak mempunyai daftar choices.',
+                    { index, field: 'choices' });
+            } else {
+                entri.choices.forEach((opsi, nomorOpsi) => {
+                    if (!opsi || typeof opsi !== 'object' || Array.isArray(opsi)) {
+                        catat('error', 'OPSI_BUKAN_OBJEK',
+                            'Pilihan ke-' + nomorOpsi + ' pada entri nomor ' + index + ' bukan objek.',
+                            { index, field: 'choices[' + nomorOpsi + ']' });
+                        return;
+                    }
+                    _periksaKondisi(opsi.condition, catat, index, 'choices[' + nomorOpsi + '].condition');
+                });
+            }
+        }
+    });
+
+    return { valid: !issues.some(masalah => masalah.severity === 'error'), issues };
+}
+
+// Kondisi adalah tempat paling berbahaya di berkas ini, dan harus diperiksa dari
+// bentuk MENTAHNYA. Menanyai normalizeCondition() apakah hasilnya kosong adalah
+// pertanyaan yang salah: normalizer memang bertugas membuang anak yang tidak
+// terbaca lalu mengembalikan sisanya, jadi `{all:[sah, rusak]}` keluar sebagai
+// `{all:[sah]}` yang tampak sehat sempurna padahal separuh syaratnya lenyap.
+//
+// Operator salah ketik lebih parah lagi. evaluateCondition() di core.js menutup
+// switch-nya dengan `default: return true`, jadi operator yang tidak dikenal bukan
+// membuat syarat gagal melainkan membuatnya SELALU LOLOS. Entri rahasia yang
+// dijaga `op: "typo"` tampil kepada semua pemain, tanpa error di mana pun.
+/**
+ * @param {boolean} [sebagaiAnak] true bila node ini anak dari not/all/any atau
+ *   elemen array. Bedanya menentukan arti `null`, lihat catatan di bawah.
+ */
+function _periksaKondisi(condition, catat, index, field, sebagaiAnak) {
+    if (condition === undefined || condition === null) {
+        // Di tingkat entri, tidak punya syarat memang sah dan itu kasus paling umum.
+        // Sebagai ANAK, artinya berubah total: `{not: null}` bukan "tanpa syarat"
+        // melainkan negasi dari sesuatu yang tidak ada. Normalizer membuang seluruh
+        // guard-nya, jadi entri yang tadinya tersembunyi berubah jadi tampil untuk
+        // semua pemain. evaluateCondition() menjawab `false` untuk bentuk mentahnya
+        // dan `true` sesudah guard-nya lenyap: dua jawaban berbeda, dan yang kedua
+        // yang benar-benar dijalankan.
+        if (sebagaiAnak) {
+            catat('error', 'ANAK_KONDISI_KOSONG',
+                'Salah satu bagian syarat pada entri nomor ' + index + ' kosong. ' +
+                'Bagian kosong membuat seluruh syaratnya dibuang, bukan diabaikan.',
+                { index, field });
+        }
+        return;
+    }
+
+    if (typeof condition === 'string') {
+        const bersih = condition.trim();
+        if (!bersih) {
+            catat('error', 'KONDISI_KOSONG',
+                'Syarat pada entri nomor ' + index + ' kosong. Isi syaratnya atau hapus fieldnya.',
+                { index, field });
+            return;
+        }
+        // Bentuk lama "a > 1 AND b == 2". Tiap potongannya harus terbaca, bukan
+        // cukup salah satunya: potongan yang gagal diparse dibuang diam-diam.
+        const potongan = bersih.split(/\s+AND\s+/i);
+        potongan.forEach((bagian, i) => {
+            if (parseSingleConditionString(bagian.trim())) return;
+            catat('error', 'KONDISI_TIDAK_TERBACA',
+                'Syarat pada entri nomor ' + index + ' tidak dapat dibaca: "' + bagian.trim() + '".',
+                { index, field: potongan.length > 1 ? field + '[' + i + ']' : field });
+        });
+        return;
+    }
+
+    if (Array.isArray(condition)) {
+        if (condition.length === 0) {
+            catat('error', 'KOMBINATOR_KOSONG',
+                'Daftar syarat pada entri nomor ' + index + ' kosong.', { index, field });
+            return;
+        }
+        condition.forEach((anak, i) => _periksaKondisi(anak, catat, index, field + '[' + i + ']', true));
+        return;
+    }
+
+    if (typeof condition !== 'object') {
+        catat('error', 'KONDISI_TIDAK_TERBACA',
+            'Syarat pada entri nomor ' + index + ' bukan bentuk syarat yang dikenal.',
+            { index, field });
+        return;
+    }
+
+    for (const kombinator of ['all', 'any']) {
+        if (condition[kombinator] === undefined) continue;
+        if (!Array.isArray(condition[kombinator]) || condition[kombinator].length === 0) {
+            catat('error', 'KOMBINATOR_KOSONG',
+                'Kombinator "' + kombinator + '" pada entri nomor ' + index + ' kosong atau bukan daftar.',
+                { index, field: field + '.' + kombinator });
+            return;
+        }
+        condition[kombinator].forEach((anak, i) =>
+            _periksaKondisi(anak, catat, index, field + '.' + kombinator + '[' + i + ']', true));
+        return;
+    }
+    if ('not' in condition) {
+        _periksaKondisi(condition.not, catat, index, field + '.not', true);
+        return;
+    }
+
+    if (typeof condition.var !== 'string' || !condition.var.trim()) {
+        catat('error', 'KONDISI_TANPA_VARIABEL',
+            'Syarat pada entri nomor ' + index + ' tidak menyebut variabel yang diperiksa.',
+            { index, field: field + '.var' });
+    }
+    if (!VALID_CONDITION_OPS.includes(condition.op)) {
+        catat('error', 'OPERATOR_KONDISI_TIDAK_DIKENAL',
+            'Syarat pada entri nomor ' + index + ' memakai operator "' + condition.op + '" yang ' +
+            'tidak dikenal. Operator asing membuat syaratnya selalu terpenuhi, jadi entri yang ' +
+            'seharusnya dijaga akan tampil untuk semua pemain.',
+            { index, field: field + '.op' });
+        return;
+    }
+    // in/!in membandingkan terhadap daftar, between terhadap sepasang batas.
+    // Bentuk operand yang salah dijawab core sebagai true, sama seperti operator
+    // asing, jadi ia hilang tanpa suara.
+    if (condition.op === 'in' || condition.op === '!in') {
+        if (!Array.isArray(condition.value)) {
+            catat('error', 'OPERAND_KONDISI_TIDAK_SESUAI',
+                'Syarat "' + condition.op + '" pada entri nomor ' + index + ' membutuhkan daftar nilai.',
+                { index, field: field + '.value' });
+        }
+    } else if (condition.op === 'between') {
+        if (!Array.isArray(condition.value) || condition.value.length < 2) {
+            catat('error', 'OPERAND_KONDISI_TIDAK_SESUAI',
+                'Syarat "between" pada entri nomor ' + index + ' membutuhkan dua batas.',
+                { index, field: field + '.value' });
+        }
+    }
+}
+
+function _sebutJenis(nilai) {
+    if (nilai === null) return 'null';
+    if (Array.isArray(nilai)) return 'array';
+    return typeof nilai;
+}
+
+// =============================================
 // Internal Helpers
 // =============================================
 
@@ -328,6 +573,7 @@ module.exports = {
     validateHubConfig,
     normalizeScriptEntry,
     normalizeScript,
+    validateScript,
     normalizeCondition,
     normalizeSetVarOp,
     autoDetectType,

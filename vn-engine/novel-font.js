@@ -45,6 +45,7 @@ const path = require('path');
 const { atomicWriteFileSync } = require('./atomic-writer');
 const { validatePathComponent, resolvePathWithinRoot } = require('./path-utils');
 const hubScaffolder = require('./hub-scaffolder');
+const { createNovelWriteScope } = require('./novel-write-scope');
 
 const APP_ROOT = path.dirname(__dirname);
 const FONTS_DIR = path.join(APP_ROOT, 'aset', 'fonts');
@@ -278,10 +279,39 @@ function _recomposeHub(novelPath) {
 }
 
 /**
+ * Folder dan berkas yang ditulis saat font diganti: novel-font.css, plus hub.html
+ * (dan hub.css/hub.js bila belum ada) dari komposit ulang. Folder partial disebut
+ * karena junction ke novel lain tidak tercakup lock novel ini.
+ */
+function fontWriteScope(novelPath) {
+    return {
+        novels: [novelPath],
+        chapters: [hubScaffolder.partialsDir(novelPath)],
+        files: [cssPath(novelPath)].concat(['hub.html', 'hub.css', 'hub.js']
+            .map(function (name) { return path.join(novelPath, name); }))
+    };
+}
+
+/**
  * Terapkan pilihan font ke novel (tulis berkas), atau cabut bila `pilihan` null.
+ *
+ * Tidak mengambil lock sendiri: pemanggilnya writer yang sudah memegang lock novel,
+ * dan lock yang sama akan ditolak oleh pemegangnya sendiri. Gantinya lease itu
+ * dioper lewat `ownership` dan diperiksa: terbitan koordinator yang sama, masih
+ * dipegang, dan mencakup novel serta folder partial-nya. Tanpa itu tidak ada yang
+ * ditulis; fungsi yang diekspor tidak boleh jadi jalur tulis tanpa penahan.
+ *
+ * @param {{scope:object, lease:object}} ownership `scope` dari createNovelWriteScope
  * @returns {{success:boolean, message:string, active:null|{sumber,id}, hubDiperbarui:boolean}}
  */
-function applySelection(novelPath, sumber, id) {
+function applySelection(novelPath, sumber, id, ownership) {
+    const scope = ownership && ownership.scope;
+    if (!scope || typeof scope.within !== 'function') {
+        throw new TypeError('applySelection: lease penulis novel wajib dioper lewat { scope, lease }.');
+    }
+    const owned = scope.within('Font novel tidak disimpan', ownership.lease, fontWriteScope(novelPath));
+    if (owned.refusal) return Object.assign({ active: null, hubDiperbarui: false }, owned.refusal);
+
     const p = cssPath(novelPath);
 
     if (!sumber || !id) {
@@ -317,7 +347,15 @@ function applySelection(novelPath, sumber, id) {
 // IPC
 // =============================================
 function registerHandlers(deps) {
-    const { ipcMain, visualNovelsDirectory, getMainWindow, dialog } = deps;
+    const { ipcMain, visualNovelsDirectory, getMainWindow, dialog, chapterCoordinator } = deps;
+
+    // Kedua writer font ikut koordinator perakitan yang SAMA dengan writer novel lain
+    // (VN-07 C3C). Tanpa koordinator perakitan gagal di sini sebelum handler terpasang.
+    const writeScope = createNovelWriteScope({
+        coordinator: chapterCoordinator,
+        visualNovelsRoot: visualNovelsDirectory,
+        owner: 'novel-font.registerHandlers'
+    });
 
     function novelDir(novelTitle) {
         return resolvePathWithinRoot(
@@ -336,22 +374,41 @@ function registerHandlers(deps) {
     });
 
     ipcMain.handle('novel-font:set', async (event, { novelTitle, sumber, id } = {}) => {
+        let lease = null;
         try {
             const dir = novelDir(novelTitle);
-            const hasil = applySelection(dir, sumber, id);
+            const held = writeScope.hold('Font novel tidak disimpan', fontWriteScope(dir));
+            if (held.refusal) return Object.assign({ active: null, hubDiperbarui: false }, held.refusal);
+            lease = held.lease;
+            const hasil = applySelection(dir, sumber, id, { scope: writeScope, lease });
             // Hub perlu dirender ulang agar preview memperlihatkan fontnya.
             const win = getMainWindow && getMainWindow();
             if (hasil.success && win) win.webContents.send('hub-html-updated', { novelTitle });
             return hasil;
         } catch (error) {
             return { success: false, message: `Gagal menyimpan font: ${error.message}`, active: null };
+        } finally {
+            if (lease) lease.release();
         }
     });
 
-    // Salin satu berkas font pilihan kreator ke `<novel>/fonts/`.
+    // Salin satu berkas font pilihan kreator ke `<novel>/fonts/`. Lock TIDAK dipegang
+    // selama dialog (pola open-file-dialog C3B): owner fisik folder novel dan fonts/
+    // dipotret sebelum dialog lalu dicocokkan sesudahnya.
     ipcMain.handle('novel-font:add-file', async (event, { novelTitle } = {}) => {
+        let lease = null;
         try {
             const dir = novelDir(novelTitle);
+            const tujuanDir = path.join(dir, CUSTOM_DIRNAME);
+            const prefix = 'Berkas font tidak ditambahkan';
+            const copyScope = (tujuan) => ({ novels: [dir], chapters: [tujuanDir], files: tujuan ? [tujuan] : [] });
+            const before = writeScope.locate(prefix, copyScope());
+            if (before.refusal) return before.refusal;
+            // mkdir rekursif di bawah akan membuat ulang folder novel yang sudah tidak ada.
+            if (!before.located.entries[0].owner.present) {
+                return { success: false, message: prefix + ' karena folder novel tidak ditemukan.' };
+            }
+
             const { canceled, filePaths } = await dialog.showOpenDialog({
                 properties: ['openFile'],
                 filters: [{ name: 'Font', extensions: FONT_EXTS.map(function (e) { return e.slice(1); }) }]
@@ -364,14 +421,19 @@ function registerHandlers(deps) {
                 return { success: false, message: 'Format font tidak didukung.' };
             }
 
-            const tujuanDir = path.join(dir, CUSTOM_DIRNAME);
-            fs.mkdirSync(tujuanDir, { recursive: true });
             const tujuan = resolvePathWithinRoot(tujuanDir, nama);
+            const entered = writeScope.afterDialog(prefix, before.located, copyScope(tujuan));
+            if (entered.refusal) return entered.refusal;
+            lease = entered.lease;
+
+            fs.mkdirSync(tujuanDir, { recursive: true });
             atomicWriteFileSync(tujuan, fs.readFileSync(sumberPath));
 
             return { success: true, file: nama, options: listOptions(dir), active: readSelection(dir) };
         } catch (error) {
             return { success: false, message: `Gagal menambah font: ${error.message}` };
+        } finally {
+            if (lease) lease.release();
         }
     });
 }
@@ -388,6 +450,7 @@ module.exports = {
     findOption,
     buildFontCss,
     readSelection,
+    fontWriteScope,
     applySelection,
     registerHandlers
 };

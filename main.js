@@ -840,7 +840,16 @@ vnEngine.initVNEngine({
     versionsManifest,
     // UX-B07: diagnostics tingkat-proses butuh `app` — userData untuk laporan
     // lintas sesi, dan web-contents-created supaya webview preview ikut terpantau.
-    app
+    app,
+    // VN-06 C2: player global tampil sebagai view terisolasi (tanpa Node) di dalam
+    // jendela game. Skema vn-player: didaftarkan di dalam initVNEngine, jadi
+    // panggilan ini harus tetap terjadi sebelum app ready.
+    isolatedPlayer: {
+        WebContentsView: require('electron').WebContentsView,
+        session,
+        protocol: require('electron').protocol,
+        net: require('electron').net
+    }
 });
 
 let logOverlayWindow = null;
@@ -1621,6 +1630,8 @@ ipcMain.on('set-snow-feature-enabled', (event, enabled) => {
 
 // ======================================= Logika GIF Overlay =================================== //
 let gifOverlayWindows = new Map(); // Map<number, BrowserWindow> untuk ID unik
+    // Player VN terisolasi adalah view, bukan BrowserWindow.
+    vnEngine.notifyGlobalVolume(volume);
 let nextOverlayId = 1;
 const gifOverlayGeometry = new Map();
 
@@ -6194,6 +6205,11 @@ function setupGameWindow(data) {
     let selectedWallpaper = data.selectedWallpaper || '';
     internetConnectionAllowed = false;
 
+            // Keluar tanpa menyimpan juga membuang cadangan draft naskah dokumen yang
+            // terbuka di jendela ini. Harus di sini, bukan di unload renderer: navigasi
+            // sudah melepas konteks dokumennya di main sebelum unload menyala.
+            try { vnEngine.discardScriptDraftsFor(win.webContents); }
+            catch (e) { console.error('[Main] Gagal membuang draft naskah saat keluar:', e.message); }
     if (typeof data === 'object' && data !== null) {
         skipScene = data.skipScene || false;
         selectedPlaylist = data.selectedPlaylist || '';
