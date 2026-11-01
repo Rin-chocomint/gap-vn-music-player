@@ -177,6 +177,34 @@ VN.State.ui = {
 VN.Documents = {
     _adapters: new Map(),
     _saveAllPromise: null,
+    _transactionHold: null,
+
+    // Transaksi chapter yang sedang ditulis main (penerapan identitas VN-05 C8).
+    // Selama terisi, simpan dan navigasi produk menolak berjalan. `inert` pada
+    // layar editor cuma menutup klik; Save All, dialog draft, dan perpindahan
+    // view juga dipanggil lewat kode (shortcut, toast, kelanjutan async), dan
+    // dokumen yang disimpan atau diganti di tengah transaksi membuat hasilnya
+    // jatuh ke editor yang sudah bukan pemiliknya.
+    holdForTransaction: function(reason) {
+        const token = { reason: String(reason || 'Transaksi chapter sedang berjalan.'), viewSwitch: false };
+        this._transactionHold = token;
+        return token;
+    },
+
+    // Pemuatan ulang sesudah commit memakai loader naskah produk, dan loader itu
+    // berpindah view sendiri. Pemegang hold boleh membuka perpindahan view untuk
+    // fase itu saja; simpan dan dialog draft tetap tertahan sampai hold dilepas.
+    allowViewSwitch: function(token, allowed) {
+        if (this._transactionHold === token) token.viewSwitch = allowed === true;
+    },
+
+    releaseTransactionHold: function(token) {
+        if (this._transactionHold === token) this._transactionHold = null;
+    },
+
+    transactionHold: function() {
+        return this._transactionHold ? this._transactionHold.reason : null;
+    },
 
     register: function(id, adapter) {
         if (typeof id !== 'string' || !id || !adapter || typeof adapter !== 'object') {
@@ -233,6 +261,11 @@ VN.Documents = {
         // Save toolbar, shortcut, dan aksi keluar dapat tiba nyaris bersamaan. Semua
         // caller harus menunggu transaksi logis yang sama, bukan memulai write kedua.
         if (this._saveAllPromise) return this._saveAllPromise;
+        const held = this.transactionHold();
+        if (held) {
+            if (VN.Toast && typeof VN.Toast.warning === 'function') VN.Toast.warning(held);
+            return Promise.resolve({ success: false, held: true, results: [] });
+        }
 
         const registry = this;
         // Mulai pada microtask berikutnya agar latch terpasang sebelum adapter pertama
@@ -581,6 +614,12 @@ VN.Workspace = {
     switchView: function(view, opts) {
         if (!this._views[view]) {
             console.warn('[VN.Workspace] View \'' + view + '\' tidak terdaftar.');
+            return;
+        }
+        const hold = VN.Documents && VN.Documents._transactionHold;
+        const held = hold && !hold.viewSwitch ? hold.reason : null;
+        if (held && view !== this._current) {
+            if (VN.Toast && typeof VN.Toast.warning === 'function') VN.Toast.warning(held);
             return;
         }
         if (view === this._current) {

@@ -2183,6 +2183,134 @@
         // ==========================================
         // FUNGSI LOAD / POPULATE HUB CONFIG
         // ==========================================
+        // Novel yang isi Profil-nya sekarang berasal dari disk (VN-07 C3G). Dilaporkan ke
+        // main lewat sesi dokumen: Profil yang tidak termuat tidak punya draft.
+        let _profileLoadedFor = null;
+        if (window.VNEditorSession) {
+            window.VNEditorSession.registerDomain('profile', { loaded: () => _profileLoadedFor });
+        }
+
+        function readProfileDetails(novelTitle, request) {
+            // Argumen kedua cuma dikirim bila sesi meminta baseline; pemanggil
+            // get-hub-details lain tidak pernah mengirimnya.
+            return request
+                ? ipcRenderer.invoke('get-hub-details', novelTitle, { session: request })
+                : ipcRenderer.invoke('get-hub-details', novelTitle);
+        }
+
+        function populateProfileFromDetails(novelTitle, details) {
+            document.getElementById('editor-story-desc').value = details.storyDesc || '';
+            document.getElementById('editor-description').value = details.description || '';
+            document.getElementById('editor-genre').value = details.genre || '';
+            document.getElementById('editor-author').value = details.author || '';
+            document.getElementById('editor-illustrator').value = details.illustrator || '';
+            document.getElementById('editor-vn-mapper').value = details.vnMapper || '';
+            document.getElementById('editor-novel-version').value = details.version || '';
+
+            // Simpan metadata lengkap untuk dipakai oleh hub preview
+            _loadedNovelMeta = {
+                title: details.title || novelTitle,
+                description: details.description || '',
+                genre: details.genre || '',
+                author: details.author || '',
+                illustrator: details.illustrator || '',
+                vnMapper: details.vnMapper || '',
+                version: details.version || '',
+                cover: details.cover || '',
+                promotionalVideo: details.promotionalVideo || ''
+            };
+
+            // Kartu cover (pratinjau + nama berkas + dimensi/rasio) dikelola
+            // initCoverCard di novelCrud.js; di sini cukup menyuapkan kenyataan disk.
+            if (typeof window._setCoverCard === 'function') {
+                var coverAbs = details.cover
+                    ? path.join(__dirname, 'visual_novels', novelTitle, details.cover)
+                    : '';
+                window._setCoverCard(details.cover ? {
+                    src: 'file:///' + coverAbs.replace(/\\/g, '/'),
+                    fsPath: coverAbs,   // dipakai kartu untuk menandai versi (mtime)
+                    fileName: details.cover
+                } : null);
+            }
+
+            // Rekonstruksi info video promosi.
+            _reconstructExistingMedia(novelTitle, details.promotionalVideo || '');
+
+            // Section Extras (Achievements): dirender dari kenyataan disk.
+            if (typeof window._refreshAchievementsCard === 'function') {
+                window._refreshAchievementsCard(novelTitle);
+            }
+
+            // Section Tampilan (font global): dibaca dari novel-font.css,
+            // bukan dari kunci JSON mana pun.
+            if (typeof window._refreshNovelFontCard === 'function') {
+                window._refreshNovelFontCard(novelTitle);
+            }
+
+            // Baris identitas (judul + aksi Ganti Nama).
+            if (typeof window._refreshNovelIdentityCard === 'function') {
+                window._refreshNovelIdentityCard(novelTitle);
+            }
+
+            // Target viewport: kanvas acuan novel. Juga menyiarkan
+            // ukurannya ke preview supaya skalanya ikut, bukan tetap 16:9.
+            if (typeof window._refreshNovelViewportCard === 'function') {
+                window._refreshNovelViewportCard(details.targetViewport || null);
+            }
+
+            // Gambar Discord RPC: dibaca dari novel-meta.json.
+            if (typeof window._refreshNovelRpcCard === 'function') {
+                window._refreshNovelRpcCard(novelTitle, details.discordRpc || null);
+            }
+        }
+
+        /**
+         * Muat ulang Profil SAJA dari disk (VN-07 C3G): sesudah transaksi rujukan aset
+         * dan dari pilihan konflik simpan. Config Hub, Inspector, dan preview Hub tidak
+         * dimuat ulang; memuat ulang seluruh novel di sini akan membuang draft Hub yang
+         * tidak disentuh transaksi mana pun.
+         *
+         * Tanpa `discardDraft`, Profil yang kotor tidak dimuat ulang, dan ketikan yang
+         * muncul selama menunggu jawaban membatalkan pemasangan isi disk.
+         */
+        async function reloadNovelProfileFromDisk(opts) {
+            opts = opts || {};
+            const novelTitle = currentlyEditingNovel;
+            if (!novelTitle || (opts.novelTitle && opts.novelTitle !== novelTitle)) {
+                return { ok: false, reason: 'novel yang terbuka sudah berganti' };
+            }
+            if (!opts.discardDraft && profileIsDirty()) {
+                return { ok: false, reason: 'Profil punya perubahan yang belum disimpan' };
+            }
+            const session = window.VNEditorSession || null;
+            const request = session ? session.request(novelTitle) : undefined;
+            const snapshotBefore = profileSnapshot();
+            const editBefore = session ? session.editSeq('profile') : null;
+            const details = await readProfileDetails(novelTitle, request);
+            if (novelTitle !== currentlyEditingNovel) return { ok: false, reason: 'novel yang terbuka sudah berganti' };
+            if (!opts.discardDraft && (profileSnapshot() !== snapshotBefore ||
+                (session && session.editSeq('profile') !== editBefore))) {
+                return { ok: false, reason: 'Profil disunting selama dimuat ulang, jadi isi dari disk tidak dipasang' };
+            }
+            if (!details || !details.success) {
+                return { ok: false, reason: (details && details.message) || 'detail novel tidak terbaca' };
+            }
+            if (opts.discardDraft) {
+                var stagedCover = document.getElementById('editor-cover-input');
+                if (stagedCover) stagedCover.value = '';
+                editorBackgroundVideoInput.value = '';
+                videoPreviewName.textContent = 'Belum ada video dipilih';
+                document.getElementById('video-upload-label')?.classList.remove('file-selected');
+            }
+            populateProfileFromDetails(novelTitle, details);
+            _profileLoadedFor = novelTitle;
+            const adopted = session ? session.adopt('profile', novelTitle, request, details.profileBaseline) : false;
+            profileMarkClean();
+            refreshHubPreview();
+            return { ok: true, baseline: adopted };
+        }
+        window.reloadNovelProfileFromDisk = reloadNovelProfileFromDisk;
+
         async function loadHubEditorData(novelTitle) {
             if (_isLoadingHub) return;
             _isLoadingHub = true;
@@ -2200,72 +2328,17 @@
                 // novel yang gagal dimuat akan tetap memamerkan cover novel sebelumnya.
                 if (typeof window._setCoverCard === 'function') window._setCoverCard(null);
 
-                // Ambil details reguler dari main process
-                const details = await ipcRenderer.invoke('get-hub-details', novelTitle);
+                // Ambil details reguler dari main process, beserta baseline Profil dari
+                // pembacaan yang sama (VN-07 C3G).
+                const profileSession = window.VNEditorSession || null;
+                const profileRequest = profileSession ? profileSession.request(novelTitle) : undefined;
+                _profileLoadedFor = null;
+                if (profileSession) profileSession.forget('profile');
+                const details = await readProfileDetails(novelTitle, profileRequest);
                 if (details.success) {
-                    document.getElementById('editor-story-desc').value = details.storyDesc || '';
-                    document.getElementById('editor-description').value = details.description || '';
-                    document.getElementById('editor-genre').value = details.genre || '';
-                    document.getElementById('editor-author').value = details.author || '';
-                    document.getElementById('editor-illustrator').value = details.illustrator || '';
-                    document.getElementById('editor-vn-mapper').value = details.vnMapper || '';
-                    document.getElementById('editor-novel-version').value = details.version || '';
-
-                    // Simpan metadata lengkap untuk dipakai oleh hub preview
-                    _loadedNovelMeta = {
-                        title: details.title || novelTitle,
-                        description: details.description || '',
-                        genre: details.genre || '',
-                        author: details.author || '',
-                        illustrator: details.illustrator || '',
-                        vnMapper: details.vnMapper || '',
-                        version: details.version || '',
-                        cover: details.cover || '',
-                        promotionalVideo: details.promotionalVideo || ''
-                    };
-
-                    // Kartu cover (pratinjau + nama berkas + dimensi/rasio) dikelola
-                    // initCoverCard di novelCrud.js; di sini cukup menyuapkan kenyataan disk.
-                    if (typeof window._setCoverCard === 'function') {
-                        var coverAbs = details.cover
-                            ? path.join(__dirname, 'visual_novels', novelTitle, details.cover)
-                            : '';
-                        window._setCoverCard(details.cover ? {
-                            src: 'file:///' + coverAbs.replace(/\\/g, '/'),
-                            fsPath: coverAbs,   // dipakai kartu untuk menandai versi (mtime)
-                            fileName: details.cover
-                        } : null);
-                    }
-
-                    // Rekonstruksi info video promosi.
-                    _reconstructExistingMedia(novelTitle, details.promotionalVideo || '');
-
-                    // Section Extras (Achievements) — dirender dari kenyataan disk.
-                    if (typeof window._refreshAchievementsCard === 'function') {
-                        window._refreshAchievementsCard(novelTitle);
-                    }
-
-                    // Section Tampilan (font global) — dibaca dari novel-font.css,
-                    // bukan dari kunci JSON mana pun.
-                    if (typeof window._refreshNovelFontCard === 'function') {
-                        window._refreshNovelFontCard(novelTitle);
-                    }
-
-                    // Baris identitas (judul + aksi Ganti Nama).
-                    if (typeof window._refreshNovelIdentityCard === 'function') {
-                        window._refreshNovelIdentityCard(novelTitle);
-                    }
-
-                    // Target viewport — kanvas acuan novel. Juga menyiarkan
-                    // ukurannya ke preview supaya skalanya ikut, bukan tetap 16:9.
-                    if (typeof window._refreshNovelViewportCard === 'function') {
-                        window._refreshNovelViewportCard(details.targetViewport || null);
-                    }
-
-                    // Gambar Discord RPC — dibaca dari novel-meta.json.
-                    if (typeof window._refreshNovelRpcCard === 'function') {
-                        window._refreshNovelRpcCard(novelTitle, details.discordRpc || null);
-                    }
+                    populateProfileFromDetails(novelTitle, details);
+                    _profileLoadedFor = novelTitle;
+                    if (profileSession) profileSession.adopt('profile', novelTitle, profileRequest, details.profileBaseline);
                 }
 
                 // Novel legacy tanpa mode terkonfirmasi. `needsConfirmation` hanya true

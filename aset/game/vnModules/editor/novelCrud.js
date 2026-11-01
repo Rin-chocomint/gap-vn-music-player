@@ -75,8 +75,45 @@
             }
         }
 
+        let _profileSaveInFlight = false;
+
+        // Penolakan simpan Profil yang jalan keluarnya memuat ulang dari disk: versi yang
+        // ditampilkan basi, baseline tidak ada/gugur, atau sesi editornya berganti.
+        function needsProfileReload(response) {
+            return !!response && (response.conflict === true || /^(BASELINE_|SESI_EDITOR_)/.test(response.code || ''));
+        }
+
+        // Konflik tidak pernah diselesaikan dengan menimpa: pilihannya cuma memuat ulang
+        // Profil dari disk (membuang draft Profil, sesudah konfirmasi bila kotor), atau
+        // membiarkan draftnya di layar untuk disalin.
+        function offerProfileReload(message) {
+            const novelTitle = currentlyEditingNovel;
+            const reload = async function () {
+                if (currentlyEditingNovel !== novelTitle || typeof window.reloadNovelProfileFromDisk !== 'function') return;
+                if (typeof window._profileIsDirty === 'function' && window._profileIsDirty()) {
+                    const ok = await showConfirmation('Muat ulang Profil dari disk? Perubahan Profil yang belum disimpan akan dibuang.');
+                    if (!ok) return;
+                }
+                const done = await window.reloadNovelProfileFromDisk({ novelTitle, discardDraft: true });
+                showNotification(done && done.ok ? 'Profil dimuat ulang dari disk.'
+                    : 'Profil belum dimuat ulang: ' + ((done && done.reason) || 'tidak diketahui') + '.', done && done.ok ? 'success' : 'error');
+            };
+            const text = message + ' Draft Profil tetap di layar.';
+            if (typeof VN !== 'undefined' && VN.Toast && typeof VN.Toast.show === 'function') {
+                VN.Toast.show(text, { type: 'error', actions: [{ label: 'Muat ulang Profil dari disk', primary: true, onClick: reload }] });
+            } else {
+                showNotification(text, 'error');
+            }
+        }
+
         async function handleUpdateNovel(scopeOpt) {
             if (!currentlyEditingNovel) return false;
+            const transactionHeld = (typeof VN !== 'undefined' && VN.Documents && typeof VN.Documents.transactionHold === 'function')
+                ? VN.Documents.transactionHold() : null;
+            if (transactionHeld) {
+                showNotification(transactionHeld, 'error');
+                return false;
+            }
             // Kunci target saat Save dimulai. IPC profil dapat menunggu file besar;
             // jangan sampai kelanjutannya menulis config ke novel yang baru dipilih.
             const saveTargetNovel = currentlyEditingNovel;
@@ -233,14 +270,26 @@
             let result = { success: true, message: configSavedMessage };
             let profileSaved = false;
             if (saveProfile) {
-                let coverFile = null;
-                if (coverFileAtStart) {
-                    coverFile = {
-                        name: coverFileAtStart.name,
-                        buffer: await coverFileAtStart.arrayBuffer()
-                    };
+                // Satu simpan Profil per kali (VN-07 C3G). Simpan kedua akan menyebut
+                // baseline yang sama dan ditolak main; ditahan di sini dengan alasan yang
+                // jelas, dan ketikan barunya tetap kotor untuk simpan berikutnya.
+                if (_profileSaveInFlight) {
+                    showNotification('Penyimpanan Profil sebelumnya masih berjalan. Tunggu sampai selesai, lalu simpan lagi.', 'error');
+                    return false;
                 }
+                const profileSession = window.VNEditorSession || null;
+                const profileRequest = profileSession ? profileSession.request(saveTargetNovel) : undefined;
+                const profileBaseline = profileSession ? profileSession.baseline('profile', saveTargetNovel) : null;
+                const endProfileSave = profileSession ? profileSession.beginSave('profile') : function () {};
+                _profileSaveInFlight = true;
+                let coverFile = null;
                 try {
+                    if (coverFileAtStart) {
+                        coverFile = {
+                            name: coverFileAtStart.name,
+                            buffer: await coverFileAtStart.arrayBuffer()
+                        };
+                    }
                     result = await VN.Utils.invokeChecked(ipcRenderer, 'update-novel-details', {
                         novelTitle: saveTargetNovel,
                         storyDesc: storyDesc,
@@ -258,13 +307,31 @@
                         rpcLargeImage: typeof window._novelRpcValue === 'function'
                             ? window._novelRpcValue() : undefined,
                         coverFile: coverFile,
-                        promotionalVideo: promotionalVideo
+                        promotionalVideo: promotionalVideo,
+                        baseline: profileBaseline
                     });
                     profileSaved = true;
+                    // Disk sekarang berisi versi yang barusan disimpan, apa pun yang
+                    // diketik selama simpan berjalan. Baseline diganti; penanda kotor
+                    // diputuskan terpisah di bawah lewat pembanding draft.
+                    if (profileSession && currentlyEditingNovel === saveTargetNovel) {
+                        profileSession.adopt('profile', saveTargetNovel, profileRequest, result.profileBaseline,
+                            { replaces: profileBaseline });
+                    }
                 } catch (error) {
-                    showNotification('Gagal menyimpan profil: ' + error.message, 'error');
+                    // Profil yang sudah dimuat ulang selagi simpan ini berjalan bukan versi
+                    // yang ditolak, jadi tawaran muat ulangnya tidak diulang.
+                    if (currentlyEditingNovel === saveTargetNovel && needsProfileReload(error && error.response)
+                        && (!profileSession || profileSession.baseline('profile', saveTargetNovel) === profileBaseline)) {
+                        offerProfileReload(error.message);
+                    } else {
+                        showNotification('Gagal menyimpan profil: ' + error.message, 'error');
+                    }
                     console.error('[VN Editor] Gagal menyimpan profil novel:', error);
                     return false;
+                } finally {
+                    _profileSaveInFlight = false;
+                    endProfileSave();
                 }
             }
 

@@ -430,6 +430,7 @@
                                     <span class="asset-info-badge">${formatFileSize(a.size)}</span>
                                 </div>
                             </div>
+                            <button class="asset-card-usage" data-path="${a.relativePath}" title="Lihat pemakaian" aria-label="Lihat pemakaian">🔍</button>
                             <button class="asset-card-delete" data-path="${a.relativePath}" title="Hapus">×</button>
                         </div>`;
                     }
@@ -446,6 +447,7 @@
                             <span class="asset-row-name" title="${a.fileName}">${a.fileName}</span>
                             <span class="asset-row-type">${a.type}</span>
                             <span class="asset-row-size">${formatFileSize(a.size)}</span>
+                            <button class="asset-row-usage" data-path="${a.relativePath}" title="Lihat pemakaian">Pemakaian</button>
                             <button class="asset-row-delete" data-path="${a.relativePath}" title="Hapus">×</button>
                         </div>`;
                     }
@@ -492,6 +494,15 @@
             const contentArea = document.getElementById('asset-content-area');
             if (contentArea) {
                 contentArea.addEventListener('click', (e) => {
+                    // Lihat pemakaian (baca-saja, assetUsagePanel.js). Tombolnya di dalam kartu,
+                    // jadi klik berhenti di sini dan pratinjau tidak ikut terbuka.
+                    const usageBtn = e.target.closest('.asset-card-usage, .asset-row-usage');
+                    if (usageBtn) {
+                        e.stopPropagation();
+                        if (window.VNAssetUsagePanel) window.VNAssetUsagePanel.open(usageBtn.dataset.path);
+                        return;
+                    }
+
                     // Delete button
                     const delBtn = e.target.closest('.asset-card-delete, .asset-row-delete');
                     if (delBtn) {
@@ -736,6 +747,67 @@
             }
         })();
 
+        // === Identitas salinan untuk tombol Duplikat Entri ===
+        // Salinan entri yang ber-entryId wajib mendapat entryId baru (kontrak
+        // identitas bagian 3). Tanpa itu sumber dan salinan tersimpan dengan id yang
+        // sama: gerbang simpan tidak menolaknya, tetapi save, catatan sudah-dibaca,
+        // dan overlay terjemahan membaca seluruh naskah sebagai bentrok, dan
+        // terjemahan entri SUMBER ikut jatuh ke teks asli.
+        //
+        // Yang diganti hanya entryId yang sah. Entri tanpa entryId (chapter legacy)
+        // disalin tanpa id: duplikat bukan jalan memasang identitas, karena chapter
+        // legacy baru boleh ber-id lewat penerapan ID bersama berkas terjemahannya.
+        // Nilai yang bentuknya bukan identitas (milik extension, rusak) juga
+        // dibiarkan; validator sudah melaporkannya, dan menimpanya berarti membuang
+        // data pihak lain.
+        const _storyIdentityCache = { tried: false, mod: null };
+        function _storyIdentity() {
+            if (_storyIdentityCache.tried) return _storyIdentityCache.mod;
+            _storyIdentityCache.tried = true;
+            try {
+                const mod = require(path.join(__dirname, '..', '..', 'vn-engine', 'story-identity.js'));
+                const complete = mod
+                    && typeof mod.duplicateEntry === 'function'
+                    && typeof mod.createEntryId === 'function'
+                    && typeof mod.isValidEntryId === 'function';
+                _storyIdentityCache.mod = complete ? mod : null;
+            } catch (e) {
+                console.warn('[VN Editor] story-identity tak tersedia, entri ber-ID tidak dapat diduplikasi:', e.message);
+            }
+            return _storyIdentityCache.mod;
+        }
+
+        // Rem untuk sumber acak yang rusak, bukan perkiraan peluang. 8 byte acak
+        // praktis tidak pernah bertabrakan, jadi tabrakan berulang berarti
+        // generatornya yang salah, dan menolak lebih baik daripada berputar terus.
+        const DUPLICATE_ID_ATTEMPTS = 16;
+
+        /** Melempar kalau identitas salinan tidak bisa dijamin; naskah belum disentuh. */
+        function prepareDuplicateEntry(entryData) {
+            if (!entryData || !Object.prototype.hasOwnProperty.call(entryData, 'entryId')) return entryData;
+            const identity = _storyIdentity();
+            if (!identity) throw new Error('story-identity tidak tersedia');
+            if (!identity.isValidEntryId(entryData.entryId)) return entryData;
+            if (typeof window.collectScriptDataFromEditor !== 'function') {
+                throw new Error('isi naskah tidak dapat dibaca untuk memeriksa entryId');
+            }
+            // Unik terhadap SELURUH dokumen yang akan disimpan, bukan cuma kartu
+            // sumber: phase, label, dan kartu ringkas chapter besar ikut ber-entryId.
+            const used = new Set();
+            window.collectScriptDataFromEditor().forEach(function (entry) {
+                if (entry && typeof entry.entryId === 'string') used.add(entry.entryId);
+            });
+            return identity.duplicateEntry(entryData, {
+                generateEntryId: function () {
+                    for (let i = 0; i < DUPLICATE_ID_ATTEMPTS; i++) {
+                        const id = identity.createEntryId();
+                        if (!used.has(id)) return id;
+                    }
+                    throw new Error('entryId baru terus bertabrakan dengan isi naskah');
+                }
+            });
+        }
+
         // Listener utama untuk tombol Tambah dan Hapus
         document.addEventListener('click', async (event) => {
             const addBtn = event.target.closest('.add-asset-btn');
@@ -752,8 +824,16 @@
             if (cloneBtn) {
                 const entryCard = cloneBtn.closest('.dialogue-entry-card');
                 if (entryCard) {
-                    // 1. Ekstrak data dari kartu saat ini
-                    const entryData = extractDataFromCard(entryCard);
+                    // 1. Ekstrak data dari kartu saat ini, lalu siapkan salinannya.
+                    //    Gagal menyiapkan berarti tidak ada kartu yang disisipkan.
+                    let entryData = extractDataFromCard(entryCard);
+                    try {
+                        entryData = prepareDuplicateEntry(entryData);
+                    } catch (error) {
+                        console.error('[VN Editor] Duplikat entri dibatalkan:', error);
+                        showNotification('Entri tidak diduplikasi karena identitas untuk salinannya tidak dapat dibuat. Naskah tidak berubah.', 'error');
+                        return;
+                    }
 
                     // 2. Buat kartu baru dengan data tersebut
                     // Dialogue entry tidak butuh availableLabels (hanya choice yang butuh), jadi [] aman.

@@ -173,6 +173,16 @@
             setTimeout(() => scriptEditorOverlay.style.display = 'none', 300);
         }
 
+        // Preview yang ditolak karena preview lain masih memegang state engine.
+        // Pintu masuknya `ipcMain.on`, jadi tidak ada nilai balik yang bisa dilihat
+        // pemanggil: tanpa listener ini, tombol Preview sekadar tidak melakukan
+        // apa-apa dan kreator menyimpulkan fiturnya rusak.
+        ipcRenderer.on('vn-engine:preview-refused', (event, info) => {
+            const pesan = (info && info.message) || 'Preview lain sedang berjalan.';
+            console.warn('[Editor] Preview ditolak:', pesan);
+            if (typeof showNotification === 'function') showNotification(pesan, 'error');
+        });
+
         ipcRenderer.on('hub-html-updated', (event, { novelTitle }) => {
             // Pastikan novel yang diupdate adalah novel yang sedang kita pratinjau
             if (novelTitle === currentlyEditing.novel) {
@@ -635,21 +645,12 @@
 
         let editorObserver = null;
         let _transitionObserver = null;
-        const editorHistory = {
-            undoStack: [],
-            redoStack: [],
-            lastHash: '',
-            isApplyingSnapshot: false,
-            maxSnapshots: 40
-        };
+        // Satu-satunya pemilik isi, revision, baseline tersimpan, dan history naskah
+        // (VN-07 B, scriptDocumentStore.js). Kanvas DOM cuma tempat mengetik; isinya
+        // masuk ke sini lewat syncScriptDocument() di bawah. Simpan, Undo/Redo,
+        // penanda kotor, dan cadangan draft semuanya membaca dari sini.
+        const scriptDocument = window.VNScriptDocumentStore.createScriptDocumentStore({ historyLimit: 40 });
         let historyDebounceTimer = null;
-        let _baselineDirtyTimer = null;
-
-        function isScriptEditorActive() {
-            if (!scriptEditorOverlay || scriptEditorOverlay.style.display === 'none') return false;
-            const activeTab = document.querySelector('.sidebar-tab.active');
-            return !!activeTab && activeTab.dataset.tab === 'story' && !!currentlyEditing.chapter;
-        }
 
         function isTypingElement(target) {
             if (!target) return false;
@@ -659,7 +660,7 @@
         }
 
         // ==========================================================
-        // EPOCH ISI NASKAH — penanda murah "sesuatu MUNGKIN berubah".
+        // SINYAL KANVAS: penanda murah "isi kanvas MUNGKIN berubah".
         //
         // `getScriptSnapshot()` bukan operasi ringan: ia menjalankan
         // `collectScriptDataFromEditor()`, yaitu ekstraksi PENUH seluruh
@@ -667,21 +668,27 @@
         // besar (yang terbesar di repo: 6.997 entri) itu berarti menyisir
         // ratusan ribu node dan membuat ratusan KB string.
         //
-        // Sampai 21 Agustus 2026 biaya itu tak pernah terasa karena poller
-        // penanda-kotor keluar lebih dulu: ia mencari elemen
-        // `[data-novel-section="story"]` yang TIDAK PERNAH ADA, jadi
-        // `scriptIsDirty()` tak pernah dipanggil dari sana. Ketika selektor itu
-        // dibetulkan (§9.14c), pemeriksaannya jadi benar-benar jalan — setiap
-        // 2 detik, selamanya, hanya untuk memutuskan apakah satu tab disorot.
-        //
-        // Epoch memutus itu tanpa mengorbankan ketelitian: selama tak ada yang
-        // menyentuh naskah, jawabannya PASTI sama, jadi boleh dipakai ulang.
-        // Arah amannya sengaja dipilih — bila ragu, hitung ulang.
+        // Poller penanda kotor (shared/state.js) menanyakan scriptIsDirty() tiap
+        // 2 detik, selamanya. Karena itu kanvas cuma diekstrak kalau ada sinyal
+        // suntingan; tanpa sinyal, jawabannya diambil dari dokumen yang sudah
+        // sinkron. Simpan, cadangan draft, Undo/Redo, dan batas operasi tetap
+        // mengekstrak paksa, jadi nilai yang diset kode tanpa event pun ikut
+        // terbawa di sana.
         // ==========================================================
-        var _scriptEpoch = 0;
-        var _scriptDirtyCache = { epoch: -1, value: false };
+        var _canvasPending = false;
+        var _applyingSnapshot = false;
 
-        function _bumpScriptEpoch() { _scriptEpoch++; }
+        function _bumpScriptEpoch() {
+            // Render dari potret dokumen (Undo/Redo, draft pulihan) bukan suntingan.
+            if (_applyingSnapshot) return;
+            if (!_canvasPending) {
+                _canvasPending = true;
+                updateUndoRedoButtons();
+            }
+            // Semua sinyal "naskah mungkin berubah" sudah lewat sini (ketikan, kartu
+            // dipindah), jadi cadangan draft cukup mendengar dari satu titik.
+            if (typeof window._scriptDraftNoteChange === 'function') window._scriptDraftNoteChange();
+        }
         window._bumpScriptEpoch = _bumpScriptEpoch;
 
         // Sinyal perubahan. `input`/`change` menangkap ketikan & pemilihan;
@@ -706,14 +713,7 @@
             }
         }
 
-        function getSnapshotHash(snapshot) {
-            try {
-                return JSON.stringify(snapshot);
-            } catch (error) {
-                console.warn('[History] Gagal membuat hash snapshot:', error);
-                return String(Date.now());
-            }
-        }
+        const getSnapshotHash = window.VNScriptDocumentStore.hashScriptContent;
 
         function getAvailableRefsFromScript(scriptData) {
             const labels = [];
@@ -730,51 +730,124 @@
             };
         }
 
+        // Kartu ditambah/dihapus/dipindah. Pergantian kartu ringkas <-> penuh di
+        // chapter besar cuma ganti tampilan entri yang sama, bukan suntingan; beda
+        // bentuk ekstraksinya diurus _reshapeScriptCards.
+        function _onCanvasMutations(mutationsList) {
+            const hanyaPergantianModeKartu = mutationsList.length > 0 &&
+                mutationsList.every(function (mutation) {
+                    if (mutation.addedNodes.length !== 1 || mutation.removedNodes.length !== 1) return false;
+                    const added = mutation.addedNodes[0];
+                    const removed = mutation.removedNodes[0];
+                    if (!added || !removed || added.nodeType !== 1 || removed.nodeType !== 1) return false;
+                    const sameOrdinal = added.dataset && removed.dataset &&
+                        added.dataset.compactOrdinal &&
+                        added.dataset.compactOrdinal === removed.dataset.compactOrdinal;
+                    const compactToFull = added.dataset?.largeHydrated === 'true' &&
+                        removed.dataset?.compactEntry === 'true';
+                    const fullToCompact = added.dataset?.compactEntry === 'true' &&
+                        removed.dataset?.largeHydrated === 'true';
+                    return !!sameOrdinal && (compactToFull || fullToCompact);
+                });
+            if (hanyaPergantianModeKartu) return;
+            _bumpScriptEpoch();
+            scheduleHistorySnapshot();
+        }
+
+        // Catatan MutationObserver baru dikirim sebagai microtask. Pembacaan di task
+        // yang sama dengan hapus/tambah kartu (klik lalu langsung Simpan atau cek
+        // kotor) tidak boleh menunggunya, jadi catatannya diambil sendiri di sini.
+        function _drainCanvasObserver() {
+            if (!editorObserver) return;
+            const records = editorObserver.takeRecords();
+            if (records.length) _onCanvasMutations(records);
+        }
+
+        function _scriptDocumentHeld() {
+            return scriptDocument.isOpen() && !!currentlyEditing.chapter &&
+                window._scriptLoadedChapter === currentlyEditing.chapter;
+        }
+
+        /**
+         * Bawa isi kanvas ke dokumen. Tanpa `force`, kanvas cuma diekstrak kalau ada
+         * sinyal suntingan. Dengan `force` selalu diekstrak; perbedaan yang ketemu
+         * tanpa sinyal ditempel ke langkah Undo yang sedang berjalan, bukan jadi
+         * langkah sendiri yang menyerobot Undo pertama kreator. Perbedaan itu tetap
+         * isi baru dan memotong Redo (mis. nilai yang diset kode tanpa event), kecuali
+         * `preserveRedo` dari _reshapeScriptCards.
+         * @returns {boolean} editor memegang dokumen dan dokumennya sudah sinkron.
+         */
+        function syncScriptDocument(force, options) {
+            _drainCanvasObserver();
+            if (!_scriptDocumentHeld()) return false;
+            const signaled = _canvasPending;
+            if (!signaled && !force) return true;
+            const content = getScriptSnapshot();
+            if (!content) return false;
+            _canvasPending = false;
+            const changed = scriptDocument.commit(content, {
+                amend: !signaled,
+                preserveRedo: !!(options && options.preserveRedo)
+            });
+            if (changed && !signaled && typeof window._scriptDraftNoteChange === 'function') {
+                window._scriptDraftNoteChange();
+            }
+            updateUndoRedoButtons();
+            return true;
+        }
+
+        // Kartu ringkas <-> penuh berganti lewat entryEditorCard.js. Bukan suntingan,
+        // tapi bentuk ekstraksinya bisa beda: kartu penuh membaca widget yang men-trim
+        // dan mem-parse, kartu ringkas mengembalikan payload mentah. Beda itu menempel
+        // ke langkah berjalan tanpa memotong Redo; nilai yang diset kode tanpa event
+        // tetap isi baru yang memotongnya. Dua-duanya cuma terpisah kalau kanvas
+        // disinkronkan tepat sebelum dan sesudah kartunya berganti. Jangan diganti
+        // penanda "ada kartu berganti sejak ekstraksi terakhir": penanda itu ikut
+        // memaafkan nilai yang diset kode di jendela yang sama, lalu Redo ke cabang
+        // lama menimpa isi yang sudah disimpan. Tanpa cabang Redo tidak ada yang
+        // dijaga, jadi dua ekstraksi tambahannya dilewati.
+        window._reshapeScriptCards = function (reshape) {
+            const guarded = !_applyingSnapshot && scriptDocument.redoDepth() > 0;
+            if (guarded) syncScriptDocument(true);
+            try {
+                return reshape();
+            } finally {
+                if (guarded && scriptDocument.redoDepth() > 0) syncScriptDocument(true, { preserveRedo: true });
+            }
+        };
+
         function updateUndoRedoButtons() {
             const undoBtn = document.getElementById('undo-script-btn');
             const redoBtn = document.getElementById('redo-script-btn');
 
             if (!undoBtn || !redoBtn) return;
 
-            const canUndo = editorHistory.undoStack.length > 1;
-            const canRedo = editorHistory.redoStack.length > 0;
+            const undoDepth = scriptDocument.undoDepth();
+            const redoDepth = scriptDocument.redoDepth();
+            // Ketikan yang belum masuk dokumen sudah bisa di-Undo (Undo menyinkronkannya
+            // dulu). Redo justru gugur begitu ketikan itu masuk, jadi tombolnya padam.
+            const canUndo = undoDepth > 0 || (_canvasPending && scriptDocument.isOpen());
+            const canRedo = redoDepth > 0 && !_canvasPending;
 
             undoBtn.disabled = !canUndo;
             redoBtn.disabled = !canRedo;
 
-            undoBtn.title = canUndo
-                ? `Undo (Ctrl+Z) - ${editorHistory.undoStack.length - 1} langkah`
+            undoBtn.title = undoDepth > 0
+                ? `Undo (Ctrl+Z) - ${undoDepth} langkah`
                 : 'Undo (Ctrl+Z)';
             redoBtn.title = canRedo
-                ? `Redo (Ctrl+Shift+Z / Ctrl+Y) - ${editorHistory.redoStack.length} langkah`
+                ? `Redo (Ctrl+Shift+Z / Ctrl+Y) - ${redoDepth} langkah`
                 : 'Redo (Ctrl+Shift+Z / Ctrl+Y)';
         }
 
+        // Batas operasi (sebelum kartu ditambah/dihapus): ketikan yang belum masuk
+        // dokumen jadi langkahnya sendiri, jadi Undo pertama membatalkan operasinya
+        // saja, bukan operasi plus ketikan sebelumnya.
         function recordHistorySnapshot() {
-            if (!isScriptEditorActive() || editorHistory.isApplyingSnapshot) return;
-
-            const snapshot = getScriptSnapshot();
-            if (!snapshot) return;
-
-            const nextHash = getSnapshotHash(snapshot);
-
-            // Hash-nya sudah terlanjur dihitung di sini, jadi jawaban "kotor?"
-            // ikut disegarkan gratis. Inilah yang membuat poll 2 detik tak pernah
-            // perlu mengekstrak ulang selagi kreator mengetik: snapshot history
-            // (debounce 280 ms) selalu tiba lebih dulu.
-            if (_scriptSavedHash !== null) {
-                _scriptDirtyCache = { epoch: _scriptEpoch, value: nextHash !== _scriptSavedHash };
-            }
-
-            if (nextHash === editorHistory.lastHash) return;
-
-            editorHistory.undoStack.push(snapshot);
-            if (editorHistory.undoStack.length > editorHistory.maxSnapshots) {
-                editorHistory.undoStack.shift();
-            }
-
-            editorHistory.redoStack = [];
-            editorHistory.lastHash = nextHash;
+            clearTimeout(historyDebounceTimer);
+            historyDebounceTimer = null;
+            if (!syncScriptDocument(true)) return;
+            scriptDocument.closeGroup();
             updateUndoRedoButtons();
         }
 
@@ -785,11 +858,9 @@
         // penyetelan programatik lewat `.value =` tidak, prinsip yang sama dipakai
         // langkah Profil.
         //
-        // SENGAJA tidak memakai editorHistory.undoStack sebagai sinyal: snapshot
-        // bergantung pada `window.collectScriptDataFromEditor` yang TIDAK PERNAH
-        // didefinisikan di codebase, jadi undoStack tak pernah tumbuh. MutationObserver
-        // juga tak dipakai karena dipasang SEBELUM updateAllJumpTargetDropdowns() yang
-        // memutasi DOM → bisa salah-centang saat script baru dibuka.
+        // SENGAJA tidak memakai history Undo atau MutationObserver sebagai sinyal:
+        // keduanya juga bergerak karena render (updateAllJumpTargetDropdowns()
+        // memutasi DOM saat script baru dibuka), jadi bisa salah-centang.
         // Latch sekali per sesi onboarding; idempoten dan murah dipanggil berulang.
         function _noteOnboardingScriptEdit() {
             if (!window._novelOnboarding || window._hasEditedScript) return;
@@ -797,128 +868,228 @@
             if (typeof window._updateOnboardingState === 'function') window._updateOnboardingState();
         }
 
+        // Ketikan dikelompokkan jadi satu langkah Undo sampai jeda 280 ms. Jeda ini
+        // cuma menentukan batas langkah; Simpan, penanda kotor, dan cadangan tidak
+        // menunggunya karena mereka menyinkronkan kanvas sendiri sebelum membaca.
         function scheduleHistorySnapshot() {
-            if (editorHistory.isApplyingSnapshot) return;
+            if (_applyingSnapshot) return;
             clearTimeout(historyDebounceTimer);
-            historyDebounceTimer = setTimeout(recordHistorySnapshot, 280);
+            historyDebounceTimer = setTimeout(_closeTypingGroup, 280);
         }
 
-        function initializeHistoryForCurrentChapter(initialSnapshot) {
-            editorHistory.undoStack = [];
-            editorHistory.redoStack = [];
-            editorHistory.lastHash = '';
-            // Saat baru selesai memuat, payload IPC sudah merupakan snapshot
-            // canonical untuk keperluan Undo/Redo (lastHash di sini cuma
-            // pembanding "apakah snapshot berikutnya beda dari yang barusan",
-            // bukan baseline dirty — lihat catatan di bawah untuk itu).
-            // Memakainya langsung menghindari parse ulang ribuan data-raw-entry
-            // hanya untuk menghasilkan data yang identik.
-            if (Array.isArray(initialSnapshot)) {
-                editorHistory.undoStack.push(initialSnapshot);
-                editorHistory.lastHash = getSnapshotHash(initialSnapshot);
-            } else {
-                recordHistorySnapshot();
-            }
+        function _closeTypingGroup() {
+            historyDebounceTimer = null;
+            if (!syncScriptDocument(false)) return;
+            scriptDocument.closeGroup();
             updateUndoRedoButtons();
+        }
 
-            // Baseline dirty TIDAK BOLEH memakai hash mentah di atas: itu hash
-            // dari `initialSnapshot` SEBELUM lewat pipeline ekstraksi
-            // (extractFromCard/collectScriptDataFromEditor), sedangkan
-            // scriptIsDirty() nanti SELALU membandingkan dengan hasil SESUDAH
-            // ekstraksi. Keduanya bisa berbeda walau isinya sama menurut engine —
-            // mis. label lama menyimpan bgmVolume sebagai string "1" padahal
-            // ekstraksi sekarang menuliskannya sebagai angka 1, atau kunci bawaan
-            // yang dipangkas `_buangBawaanTakDisentuh`. Membandingkan mentah vs
-            // hasil-ekstraksi membuat chapter yang BELUM disentuh sama sekali
-            // dilaporkan "kotor" hanya karena formatnya beda dari kali terakhir
-            // file itu disimpan — persis yang dikeluhkan tester (konfirmasi
-            // "belum disimpan" muncul walau tak ada yang diubah).
-            //
-            // Baseline yang benar HARUS lewat pipeline ekstraksi yang sama, jadi
-            // dikerjakan satu kali lewat markScriptSaved() tanpa argumen. Supaya
-            // itu tak menambah beban ke jalur render chapter besar, pekerjaannya
-            // dijeda lewat setTimeout(0): scriptIsDirty() aman menjawab "belum
-            // kotor" selama _scriptSavedHash masih null (baseline belum siap).
-            _scriptSavedHash = null;
-            _scriptDirtyCache = { epoch: _scriptEpoch, value: false };
-            const chapterSaatIni = currentlyEditing.chapter;
-            clearTimeout(_baselineDirtyTimer);
-            _baselineDirtyTimer = setTimeout(function () {
-                if (currentlyEditing.chapter !== chapterSaatIni) return;
-                markScriptSaved();
-            }, 0);
+        function scriptDocumentKey() {
+            return JSON.stringify([currentlyEditing.novel || '', currentlyEditing.chapter || '']);
+        }
+
+        // Pemuatan = dokumen baru: generasi baru, history kosong, baseline = kanvas
+        // yang barusan dirender menurut serializer produk.
+        //
+        // Bukan payload IPC mentah. Label lama menyimpan bgmVolume sebagai string "1"
+        // sementara ekstraksi menulis angka 1, dan kunci bawaan dipangkas
+        // `_buangBawaanTakDisentuh`. Baseline mentah membuat chapter yang belum
+        // disentuh langsung terbaca kotor (konfirmasi "belum disimpan" muncul walau
+        // tidak ada yang diubah). Ekstraksinya sinkron di sini; chapter besar sudah
+        // menyediakan tahap "Menyiapkan riwayat Undo" untuk itu.
+        function initializeHistoryForCurrentChapter() {
+            clearTimeout(historyDebounceTimer);
+            historyDebounceTimer = null;
+            const content = getScriptSnapshot();
+            if (Array.isArray(content)) {
+                scriptDocument.open(scriptDocumentKey(), content);
+            } else {
+                // Tanpa isi yang terbaca, tidak ada dokumen: Simpan menolak dan
+                // penanda kotor diam, bukan memegang baseline kosong.
+                scriptDocument.close();
+            }
+            _canvasPending = false;
+            // Mutasi render (dropdown lompatan, kontrol transisi) bukan suntingan.
+            if (editorObserver) editorObserver.takeRecords();
+            updateUndoRedoButtons();
         }
 
         // ===== Deteksi dirty script (untuk konfirmasi simpan saat tekan "Kembali") =====
-        // Bandingkan isi editor saat ini dengan baseline terakhir (saat dimuat / disimpan).
-        var _scriptSavedHash = null;
+        // Hash isi dokumen dibandingkan dengan hash potret yang terakhir tersimpan, jadi
+        // Undo sampai kembali ke isi tersimpan terbaca bersih lagi.
 
-        /** @param {string} [hashSiap] hash isi saat ini bila pemanggil sudah punya. */
-        function markScriptSaved(hashSiap) {
-            _scriptSavedHash = (typeof hashSiap === 'string' && hashSiap)
-                ? hashSiap
-                : getSnapshotHash(getScriptSnapshot());
-            // Baru saja disimpan/dimuat → menurut definisi bersih.
-            _scriptDirtyCache = { epoch: _scriptEpoch, value: false };
+        // Kompatibilitas: "isi kanvas sekarang adalah isi tersimpan". Jalur Simpan
+        // tidak memakai ini; ia menandai potret yang benar-benar dikirim
+        // (_markScriptDocumentSaved), karena ketikan selama save harus tetap kotor.
+        function markScriptSaved() {
+            if (!syncScriptDocument(true)) return false;
+            const info = scriptDocument.describe();
+            return scriptDocument.markSaved({ generation: info.generation, revision: info.revision, hash: info.hash });
         }
 
         function scriptIsDirty() {
             if (!currentlyEditing.chapter) return false;
-            if (_scriptSavedHash === null) return false;
-            // Tak ada yang menyentuh naskah sejak jawaban terakhir → jawabannya
-            // pasti masih sama. Inilah yang membuat poll tiap 2 detik gratis saat
-            // kreator sedang membaca, bukan mengetik.
-            if (_scriptDirtyCache.epoch === _scriptEpoch) return _scriptDirtyCache.value;
-            var snap = getScriptSnapshot();
-            if (!snap) return false;
-            var kotor = getSnapshotHash(snap) !== _scriptSavedHash;
-            _scriptDirtyCache = { epoch: _scriptEpoch, value: kotor };
-            return kotor;
+            // Editor harus benar-benar MEMEGANG chapter ini. Latch yang sama dipakai
+            // saveScriptChanges() untuk menolak menyimpan, dan dua jawaban itu wajib
+            // sejalan: kalau tidak, konfirmasi "belum disimpan" muncul untuk sesuatu
+            // yang tombol Simpannya sendiri akan menolak.
+            //
+            // Latchnya lepas saat masuk mode preview, saat pemuatan chapter gagal, dan
+            // saat pemuatan dibatalkan. Ketiganya juga mengosongkan #script-editor-area,
+            // jadi ekstraksi menghasilkan [] dan perbandingan dengan baseline lama
+            // terbaca seperti "seluruh naskah dihapus". Tidak ada kekotoran yang
+            // disembunyikan di sini: tanpa kartu di area itu, memang tidak ada yang
+            // bisa disunting kreator.
+            if (window._scriptLoadedChapter !== currentlyEditing.chapter) return false;
+            // Tanpa sinyal suntingan, jawabannya dari dokumen yang sudah sinkron: poll
+            // tiap 2 detik gratis selagi kreator membaca. Ekstraksi yang gagal padahal
+            // ada suntingan terbaca kotor; diam di situ bisa menghilangkan pekerjaan.
+            if (!syncScriptDocument(false)) return _canvasPending && scriptDocument.isOpen();
+            return scriptDocument.isDirty();
         }
         window._markScriptSaved = markScriptSaved;
         window._scriptIsDirty = scriptIsDirty;
+        // Rumus hash yang sama dengan pembanding dirty dan baseline dokumen. Modul
+        // draft memakainya untuk membandingkan isi draft dengan baseline; rumus
+        // kedua di pemanggil akan diam-diam berbeda.
+        window._getScriptSnapshotHash = getSnapshotHash;
 
-        function restoreSnapshot(snapshot) {
+        // Potret dokumen untuk Simpan dan cadangan: suntingan yang belum masuk dokumen
+        // ikut lebih dulu, jadi tidak ada yang tertinggal satu ketikan, dan keduanya
+        // membaca keadaan yang sama dengan Undo. null berarti editor tidak memegang
+        // chapter ini; kanvas kosong di keadaan itu bukan "naskah dihapus".
+        function captureScriptDocument() {
+            if (!syncScriptDocument(true)) return null;
+            return scriptDocument.snapshot();
+        }
+        window._captureScriptDocument = captureScriptDocument;
+
+        // Hanya potret dari pemuatan yang sama (generasi) yang boleh jadi baseline;
+        // jawaban save dokumen lama ditolak di sini. History tidak disentuh.
+        window._markScriptDocumentSaved = function (snapshot) {
+            return scriptDocument.markSaved(snapshot);
+        };
+
+        // Bentuk lama untuk scriptDraftRecovery.js.
+        function captureScriptDraftSnapshot() {
+            const snapshot = captureScriptDocument();
+            return snapshot ? { snapshot: snapshot.content, hash: snapshot.hash, dirty: snapshot.dirty } : null;
+        }
+        window._captureScriptDraftSnapshot = captureScriptDraftSnapshot;
+
+        function scriptBaselineHash() {
+            return _scriptDocumentHeld() ? scriptDocument.baselineHash() : null;
+        }
+        window._scriptBaselineHash = scriptBaselineHash;
+
+        // Proyeksi baca-saja untuk test dan smoke; tidak menyinkronkan kanvas. Hash
+        // dibuang karena isinya seluruh naskah dalam bentuk teks.
+        window._scriptDocumentState = function () {
+            const info = scriptDocument.describe();
+            delete info.hash;
+            delete info.savedHash;
+            info.pending = _canvasPending;
+            return info;
+        };
+
+        /**
+         * Gambar ulang kanvas dari potret dokumen (Undo/Redo, draft pulihan).
+         * Kanvas sesudahnya sama dengan dokumen, jadi sinyal dan catatan mutasi dari
+         * render ini dibuang. Kalau dibiarkan, render menyalakan sinkron yang bisa jadi
+         * langkah history baru dan memotong Redo. Render yang gagal di tengah jalan
+         * justru ditandai tertunda supaya pembacaan berikutnya mengambil isi kanvas
+         * yang sebenarnya.
+         */
+        function restoreSnapshot(snapshot, afterRender) {
             if (!Array.isArray(snapshot)) return;
 
-            editorHistory.isApplyingSnapshot = true;
+            _applyingSnapshot = true;
+            clearTimeout(historyDebounceTimer);
+            historyDebounceTimer = null;
+            let rendered = false;
             try {
                 const groupedData = groupScriptByPhase(snapshot);
                 const refs = getAvailableRefsFromScript(snapshot);
                 renderGroupedScriptEditor(groupedData, refs.labels, refs.phases);
                 updateAllJumpTargetDropdowns();
+                if (typeof afterRender === 'function') afterRender();
 
                 if (typeof window.checkSpriteTransitionVisibility === 'function') {
                     setTimeout(window.checkSpriteTransitionVisibility, 100);
                 }
+                rendered = true;
             } finally {
-                editorHistory.lastHash = getSnapshotHash(snapshot);
-                editorHistory.isApplyingSnapshot = false;
+                if (editorObserver) editorObserver.takeRecords();
+                _canvasPending = !rendered;
+                _applyingSnapshot = false;
                 updateUndoRedoButtons();
             }
         }
 
+        // Isi dokumen berganti tanpa sinyal kanvas (catatan render dibuang), jadi
+        // cadangan draft diberi tahu langsung.
+        function _noteScriptDocumentChanged() {
+            if (typeof window._scriptDraftNoteChange === 'function') window._scriptDraftNoteChange();
+        }
+
+        // Ketikan yang belum masuk dokumen disinkronkan dulu jadi langkahnya sendiri.
+        // Tanpa itu Undo melompati ketikan terakhir dan ketikan itu hilang dari Redo.
         function undoScriptChanges() {
-            if (editorHistory.undoStack.length <= 1) return;
-
-            const currentSnapshot = editorHistory.undoStack.pop();
-            editorHistory.redoStack.push(currentSnapshot);
-
-            const prevSnapshot = editorHistory.undoStack[editorHistory.undoStack.length - 1];
-            restoreSnapshot(prevSnapshot);
+            clearTimeout(historyDebounceTimer);
+            historyDebounceTimer = null;
+            if (!syncScriptDocument(true)) return;
+            const previous = scriptDocument.undo();
+            if (!previous) {
+                updateUndoRedoButtons();
+                return;
+            }
+            restoreSnapshot(previous.content);
+            _noteScriptDocumentChanged();
         }
 
         function redoScriptChanges() {
-            if (editorHistory.redoStack.length === 0) return;
-
-            const nextSnapshot = editorHistory.redoStack.pop();
-            editorHistory.undoStack.push(nextSnapshot);
-            restoreSnapshot(nextSnapshot);
+            clearTimeout(historyDebounceTimer);
+            historyDebounceTimer = null;
+            // Ketikan yang tertunda adalah edit baru: masuk dulu dan memotong Redo.
+            if (!syncScriptDocument(true)) return;
+            const next = scriptDocument.redo();
+            if (!next) {
+                updateUndoRedoButtons();
+                return;
+            }
+            restoreSnapshot(next.content);
+            _noteScriptDocumentChanged();
         }
 
         window.initializeEditorHistoryForChapter = initializeHistoryForCurrentChapter;
         window.undoScriptChanges = undoScriptChanges;
         window.redoScriptChanges = redoScriptChanges;
+
+        // Draft pulihan dipasang sebagai SATU langkah suntingan di atas naskah sumber,
+        // lewat render yang sama dengan Undo. Baseline tetap milik script.json yang
+        // barusan dibaca, jadi editor kotor dan Undo sekali kembali ke sumber.
+        function applyRecoveredScriptDraft(snapshot) {
+            if (!Array.isArray(snapshot)) return false;
+            clearTimeout(historyDebounceTimer);
+            historyDebounceTimer = null;
+            if (!syncScriptDocument(true)) return false;
+            scriptDocument.closeGroup();
+            scriptDocument.commit(snapshot);
+            scriptDocument.closeGroup();
+            restoreSnapshot(scriptDocument.snapshot().content, function () {
+                if (typeof updateImagePreviewUI === 'function') {
+                    scriptEditorArea.querySelectorAll('.image-input').forEach(input => updateImagePreviewUI(input));
+                }
+                if (typeof toggleTransitionOutControls === 'function') {
+                    scriptEditorArea.querySelectorAll('.persist-background-checkbox').forEach(checkbox => {
+                        toggleTransitionOutControls(checkbox);
+                    });
+                }
+            });
+            _noteScriptDocumentChanged();
+            return true;
+        }
+        window._applyRecoveredScriptDraft = applyRecoveredScriptDraft;
 
         // (Chip "jenis player" di header chapter DICABUT 2026-07-30 atas keputusan
         //  pengembang. Alasannya: untuk novel yang SELURUH chapternya custom — DDLC,
@@ -931,18 +1102,51 @@
         // Guard untuk mencegah race condition saat user switch chapter cepat
         let _loadChapterRequestId = 0;
 
+        // Dokumen berakhir: generasi naik, history dan baseline dilepas. Pemuatan
+        // berikutnya, termasuk chapter yang sama, selalu mulai dari dokumen baru.
+        function closeScriptDocument() {
+            clearTimeout(historyDebounceTimer);
+            historyDebounceTimer = null;
+            scriptDocument.close();
+            _canvasPending = false;
+            updateUndoRedoButtons();
+        }
+
         function cancelPendingChapterLoad() {
             _loadChapterRequestId++;
             _indikatorSelesai();
-            clearTimeout(historyDebounceTimer);
             clearTimeout(window.spriteTransitionCheckTimeout);
             if (editorObserver) {
                 editorObserver.disconnect();
                 editorObserver = null;
             }
+            closeScriptDocument();
             window._scriptLoadedChapter = null;
+            window._scriptDiskRevision = null;
+            if (typeof window._renameEditorDocumentClosing === 'function') {
+                window._renameEditorDocumentClosing();
+            }
+            if (typeof window._scriptDraftDocumentClosing === 'function') {
+                window._scriptDraftDocumentClosing();
+            }
         }
         window.cancelPendingChapterLoad = cancelPendingChapterLoad;
+
+        // Identitas dokumen naskah yang SEDANG dipegang editor (nama lamanya
+        // menyesatkan: ini bukan revision isi). Bukan sekadar nama chapter: generasi
+        // dokumen naik tiap kali pemuatan dimulai, selesai, atau dibatalkan, jadi
+        // memuat ulang chapter yang sama pun menghasilkan token berbeda.
+        //
+        // Dipakai modul draft untuk membuang jawaban IPC milik dokumen lama. Selama
+        // IPC berjalan kreator masih bisa pindah chapter atau memuat ulang.
+        function scriptDocRevision() {
+            return JSON.stringify([
+                currentlyEditing.novel || '',
+                currentlyEditing.chapter || '',
+                scriptDocument.generation()
+            ]);
+        }
+        window._scriptDocRevision = scriptDocRevision;
 
         // Muat isi script.json dari chapter yang dipilih
         async function loadChapterScript(chapterName) {
@@ -954,14 +1158,32 @@
             }
 
             const requestId = ++_loadChapterRequestId;
+            // Dokumen lama berakhir sebelum IPC: jawaban save miliknya yang tiba
+            // selama pemuatan ditolak lewat generasi, dan kanvasnya sebentar lagi
+            // diganti layar memuat.
+            closeScriptDocument();
 
             // Bersihkan lint panel dari chapter sebelumnya
             if (typeof window.clearLintPanel === 'function') window.clearLintPanel();
 
             currentlyEditing.chapter = chapterName;
             // Editor BELUM memegang isi chapter ini sampai render sukses. Selama
-            // jendela ini menyimpan harus ditolak — lihat guard di saveScriptChanges().
+            // jendela ini menyimpan harus ditolak, lihat guard di saveScriptChanges().
             window._scriptLoadedChapter = null;
+            // Ikat konteks di main SEBELUM pembacaan normal. Chapter dengan
+            // transaksi parsial memang harus ditolak pembaca, tetapi kreator tetap
+            // membutuhkan drawer Rename untuk memeriksa dan memulihkannya.
+            if (typeof window._renameEditorDocumentOpening === 'function') {
+                window._renameEditorDocumentOpening({
+                    storyTitle: currentlyEditing.novel,
+                    chapterName: chapterName
+                });
+            }
+            // Cadangan draft dokumen sebelumnya berhenti di sini: timer dan jawaban
+            // yang masih tertunda milik dokumen lama, bukan chapter yang sedang dibuka.
+            if (typeof window._scriptDraftDocumentOpening === 'function') {
+                window._scriptDraftDocumentOpening();
+            }
             switchWorkspaceView('script');
             editingChapterName.textContent = `Membuka: ${chapterName}`;
             _setKontrolSaatMemuat(true);
@@ -1063,7 +1285,7 @@
                         _indikatorLapor(5, 'Menyiapkan riwayat Undo', 0, 1, '');
                         await _nafas();
                         if (batal()) return;
-                        initializeHistoryForCurrentChapter(result.data);
+                        initializeHistoryForCurrentChapter();
                         historySiap = true;
                         _indikatorLapor(5, 'Menyiapkan riwayat Undo', 1, 1, 'Selesai');
                         await _nafas();
@@ -1088,30 +1310,7 @@
                 const targetNode = scriptEditorArea;
                 const config = { childList: true, subtree: true };
 
-                // Callback yang akan dijalankan setiap ada perubahan
-                const callback = function (mutationsList, observer) {
-                    const hanyaPergantianModeKartu = mutationsList.length > 0 &&
-                        mutationsList.every(function (mutation) {
-                            if (mutation.addedNodes.length !== 1 || mutation.removedNodes.length !== 1) return false;
-                            const added = mutation.addedNodes[0];
-                            const removed = mutation.removedNodes[0];
-                            if (!added || !removed || added.nodeType !== 1 || removed.nodeType !== 1) return false;
-                            const sameOrdinal = added.dataset && removed.dataset &&
-                                added.dataset.compactOrdinal &&
-                                added.dataset.compactOrdinal === removed.dataset.compactOrdinal;
-                            const compactToFull = added.dataset?.largeHydrated === 'true' &&
-                                removed.dataset?.compactEntry === 'true';
-                            const fullToCompact = added.dataset?.compactEntry === 'true' &&
-                                removed.dataset?.largeHydrated === 'true';
-                            return !!sameOrdinal && (compactToFull || fullToCompact);
-                        });
-                    if (hanyaPergantianModeKartu) return;
-                    // Kartu ditambah/dihapus/dipindah — isi naskah mungkin berubah.
-                    _bumpScriptEpoch();
-                    scheduleHistorySnapshot();
-                };
-
-                editorObserver = new MutationObserver(callback);
+                editorObserver = new MutationObserver(_onCanvasMutations);
                 editorObserver.observe(targetNode, config);
 
                 // Jalur bertahap sudah menyapu ini sebagai tahap 3.
@@ -1122,11 +1321,41 @@
                 }
 
                 if (!targetLompatanSiap) updateAllJumpTargetDropdowns();
-                if (!historySiap) initializeHistoryForCurrentChapter(result.data);
+                if (!historySiap) initializeHistoryForCurrentChapter();
 
                 // Render sukses → editor kini benar-benar memegang isi chapter ini,
                 // sehingga menyimpan aman (termasuk bila chapter memang kosong).
                 window._scriptLoadedChapter = chapterName;
+                // Versi berkas yang barusan dibaca. Jalur simpan mengirimkannya kembali
+                // supaya backend dapat menolak penulisan yang lahir dari versi lama.
+                window._scriptDiskRevision = result.revision;
+                // Konteks transaksi rename hanya boleh dipasang setelah editor
+                // benar-benar merender versi yang dibacanya. Nama chapter dari
+                // renderer bukan izin; main akan menerbitkan generasinya sendiri.
+                if (typeof window._renameEditorDocumentLoaded === 'function') {
+                    window._renameEditorDocumentLoaded({
+                        storyTitle: currentlyEditing.novel,
+                        chapterName: chapterName
+                    });
+                }
+                // Draft diikat sesudah render DAN revisi terpasang: tawaran pemulihan
+                // dibandingkan dengan naskah yang benar-benar dipegang editor, dan
+                // konflik dinilai terhadap revisi yang akan dipakai Simpan.
+                if (typeof window._scriptDraftDocumentLoaded === 'function') {
+                    window._scriptDraftDocumentLoaded({
+                        storyTitle: currentlyEditing.novel,
+                        chapterName: chapterName,
+                        revision: result.revision
+                    });
+                }
+
+                // Diagnostik dari backend, ditampilkan setelah kartunya berdiri supaya
+                // panelnya tidak ikut tersapu render. Yang paling penting di sini adalah
+                // masalah yang TIDAK punya wujud di editor, mis. syarat yang gagal dibaca:
+                // tanpa panel ini kreator baru sadar setelah alur ceritanya berubah.
+                if (typeof window.showBackendScriptIssues === 'function') {
+                    window.showBackendScriptIssues(result.issues);
+                }
                 scriptEditorArea.setAttribute('aria-busy', 'false');
                 editingChapterName.textContent = `Mengedit: ${chapterName}`;
                 _setKontrolSaatMemuat(false);
@@ -1149,6 +1378,7 @@
                         _detailErrorNaskah(error && error.message), chapterName);
                     editingChapterName.textContent = `Gagal membuka: ${chapterName}`;
                     window._scriptLoadedChapter = null;
+                    closeScriptDocument();
                     _setKontrolSaatMemuat(true);
                     return;
                 }
@@ -1204,6 +1434,7 @@
             renderAssetExplorer(chapterAssets, 'chapter-asset-content');
             setChapterAssetsAvailable(true);
         }
+        window.loadChapterScript = loadChapterScript;
 
         // ==============================================================
         // PEMUATAN NASKAH BERTAHAP
@@ -1322,7 +1553,7 @@
             total = Number(total) || 0;
             window._vnEditorCompactMode = active;
             window._vnEditorLargeScriptCount = active ? total : 0;
-            editorHistory.maxSnapshots = active ? 8 : 40;
+            scriptDocument.setHistoryLimit(active ? 8 : 40);
             scriptEditorArea.classList.toggle('large-script-mode', active);
 
             const toolbar = document.getElementById('large-script-toolbar');
@@ -1822,10 +2053,47 @@
         // PENTING: simpan SCRIPT lebih dulu — handleUpdateNovel('all') memanggil
         // loadNovelForEditing yang me-reset currentlyEditing.chapter ke null, sehingga
         // jika urutannya terbalik perubahan script bisa terlewat tak tersimpan.
+        // Nama dokumen dan alasan gagal yang layak dibaca kreator. Kunci id-nya
+        // mengikuti adapter yang didaftarkan VN.Documents di shared/state.js.
+        const NAMA_DOKUMEN = {
+            'script': 'Naskah',
+            'translation': 'Terjemahan',
+            'chapter-manifest': 'Manifest chapter',
+            'achievements': 'Achievement',
+            'player-code': 'Kode player',
+            'hub-code': 'Kode hub',
+            'profile-hub-player': 'Profil, hub, dan player'
+        };
+        const ALASAN_SAVE_ALL = {
+            'masih-dirty-setelah-save': 'ada perubahan baru yang masuk selagi penyimpanan berlangsung',
+            'save-tidak-tersedia': 'dokumen itu tidak menyediakan jalur penyimpanan'
+        };
+
+        // Kegagalan saveAll() dulu berhenti di window._lastDocumentSaveResult saja.
+        // Pemanggilnya cuma membatalkan navigasi, jadi dari kursi kreator memang
+        // tidak ada yang terjadi: tidak pindah, tidak ada pesan, tidak ada error.
+        //
+        // Yang disuarakan di sini HANYA kegagalan yang punya `reason`. Kegagalan
+        // tanpa reason datang dari adapter yang save-nya sendiri sudah menampilkan
+        // errornya, dan menambah satu pesan lagi cuma menggandakan keluhan yang sama.
+        function _laporkanSaveAllGagal(aggregate) {
+            const gagal = (aggregate && Array.isArray(aggregate.results))
+                ? aggregate.results.find(hasil => hasil.success === false && hasil.reason)
+                : null;
+            if (!gagal) return;
+            const nama = NAMA_DOKUMEN[gagal.id] || gagal.id;
+            const alasan = ALASAN_SAVE_ALL[gagal.reason] || gagal.reason;
+            showNotification(
+                nama + ' belum tersimpan karena ' + alasan + '. Simpan sekali lagi sebelum berpindah.',
+                'error'
+            );
+        }
+
         async function _saveAllNovelChanges() {
             if (VN.Documents && typeof VN.Documents.saveAll === 'function') {
                 const aggregate = await VN.Documents.saveAll();
                 window._lastDocumentSaveResult = aggregate;
+                if (aggregate.success !== true) _laporkanSaveAllGagal(aggregate);
                 return aggregate.success === true;
             }
             if (currentlyEditing.chapter &&
@@ -1920,7 +2188,13 @@
                     },
                     {
                         label: 'Keluar Tanpa Simpan',
-                        onClick: function () { _performBackToSelection(); }
+                        onClick: function () {
+                            // Keluar tanpa simpan membuang ketikan itu, jadi cadangannya
+                            // ikut dibuang; kalau tidak, draft yang sudah dibuang muncul
+                            // lagi saat chapter dibuka.
+                            if (typeof window._scriptDraftDiscard === 'function') window._scriptDraftDiscard();
+                            _performBackToSelection();
+                        }
                     },
                     {
                         label: 'Batal',

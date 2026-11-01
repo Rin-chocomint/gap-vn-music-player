@@ -2430,10 +2430,17 @@
             };
         }
 
-        // skipMode: tanpa UI — mati di runtime player (state.isSkipModeAllowed
-        // tak pernah dibaca). Nilai default tetap true untuk backward compat data.
         if (!pp.restrictions) pp.restrictions = {};
         if (pp.restrictions.skipMode === undefined) pp.restrictions.skipMode = true;
+
+        var skipCheck = document.getElementById('pp-skip-mode');
+        if (skipCheck) {
+            skipCheck.checked = pp.restrictions.skipMode !== false;
+            skipCheck.onchange = function () {
+                if (!pp.restrictions) pp.restrictions = {};
+                pp.restrictions.skipMode = skipCheck.checked;
+            };
+        }
     }
 
     // ==========================================
@@ -4106,6 +4113,169 @@
     // `webview.reload()`: listener IPC engine belum terdaftar, payload hilang tanpa
     // jejak, dan preview jadi KOSONG — persis gejala "harus keluar vnManager dulu"
     // yang dilaporkan user. Yang ditunggu = penanda kenyataan, bukan durasi.
+    // Tiga jawaban yang berbeda, dan menyamakannya membuat salah satunya salah
+    // diperlakukan. `REGISTERED` berarti main sudah memegang permukaannya DAN bisa
+    // melepasnya lagi. `UNMANAGED` berarti tulisannya sudah tertahan tetapi
+    // lifecycle-nya tidak dapat dipantau: preview boleh jalan, cuma nomor
+    // webContents itu bisa tertinggal di daftar dan menolak window gameplay
+    // berikutnya yang mewarisinya. `FAILED` berarti kita tidak tahu apa-apa, dan
+    // "tidak tahu" bukan izin.
+    var SURFACE_REGISTERED = 'registered';
+    var SURFACE_UNMANAGED = 'unmanaged';
+    var SURFACE_FAILED = 'failed';
+
+    /**
+     * Konfirmasi ke main bahwa webview ini permukaan preview.
+     *
+     * Pendaftaran yang sesungguhnya terjadi di main lewat did-attach-webview,
+     * yang menyala sebelum guest menjalankan apa pun; kalau perlindungannya
+     * menunggu panggilan dari sini, celahnya selebar jarak antara webview
+     * menempel dan dom-ready.
+     *
+     * Tapi itu BUKAN alasan menganggap konfirmasi ini formalitas. Hook di main
+     * bisa gagal, ipcMain bisa belum siap, dan invoke bisa ditolak; kalau
+     * semuanya diasumsikan berhasil, preview yang tidak terlindungi tetap jalan
+     * dan menulis progres pemain tanpa satu pun pihak tahu. Karena itu jawabannya
+     * dikembalikan sebagai status yang menentukan, bukan boolean yang dibuang.
+     *
+     * @returns {Promise<{state: string, webContentsId: (number|null), message: string}>}
+     */
+    function _confirmPreviewSurface(webview) {
+        var id = null;
+        try {
+            id = (webview && webview.getWebContentsId) ? webview.getWebContentsId() : null;
+        } catch (e) {
+            id = null;   // webContents-nya sudah hilang sebelum sempat ditanya
+        }
+        if (id == null) {
+            return Promise.resolve({
+                state: SURFACE_FAILED, webContentsId: null,
+                message: 'webContents webview tidak tersedia.'
+            });
+        }
+        return ipcRenderer.invoke('preview:register-surface', { webContentsId: id })
+            .then(function (r) {
+                if (r && r.success) return { state: SURFACE_REGISTERED, webContentsId: id, message: '' };
+                if (r && r.protected) {
+                    return {
+                        state: SURFACE_UNMANAGED, webContentsId: id,
+                        message: (r && r.message) || 'lifecycle permukaan preview tidak dapat dipantau'
+                    };
+                }
+                return {
+                    state: SURFACE_FAILED, webContentsId: id,
+                    message: (r && r.message) || 'jawaban main tidak dikenali'
+                };
+            }, function (err) {
+                return {
+                    state: SURFACE_FAILED, webContentsId: id,
+                    message: (err && err.message) || String(err)
+                };
+            });
+    }
+
+    /**
+     * Masih webview yang sama yang dipegang frame, dan masih hidup?
+     *
+     * Jawaban konfirmasi datang belakangan. Di antaranya kreator bisa berpindah
+     * target, mode, atau novel, dan frame sudah memasang webview LAIN. Jawaban
+     * untuk webview kemarin yang menyalakan interpreter di webview hari ini
+     * berarti sesi yang dimulai atas nama permukaan yang sudah tidak ada.
+     */
+    function _previewSurfaceStillCurrent(webview) {
+        if (!webview) return false;
+        if (webview.isConnected === false) return false;
+        var frame = _playerPreviewFrame;
+        var current = (frame && frame.getWebview) ? frame.getWebview() : null;
+        return current === webview;
+    }
+
+    /**
+     * Preview TIDAK dijalankan: katakan apa yang gagal, dan beri jalan mencoba lagi.
+     *
+     * Pesan di konsol saja tidak cukup. Dari kursi kreator, preview yang berhenti
+     * tanpa pesan terbaca sebagai fitur rusak, dan tebakan pertamanya bukan
+     * "pendaftaran permukaannya gagal".
+     */
+    function _reportPreviewNotStarted(status, webview) {
+        var pesan = 'Preview tidak dijalankan: permukaannya belum terkonfirmasi terlindungi (' +
+            status.message + ').';
+        console.error('[Preview] ' + pesan + ' webContents: ' + status.webContentsId);
+        try {
+            VN.Toast.show(pesan, {
+                type: 'error',
+                actions: [{
+                    label: 'Coba Lagi',
+                    primary: true,
+                    onClick: function () {
+                        // Muat ulang webview-nya: dom-ready berikutnya memicu
+                        // konfirmasi baru lewat jalur yang sama persis.
+                        try {
+                            if (webview && webview.reload) webview.reload();
+                            else initPlayerPreview();
+                        } catch (e) {
+                            console.error('[Preview] Gagal memuat ulang preview:', e.message);
+                        }
+                    }
+                }]
+            });
+        } catch (e) { /* toast tak tersedia: catatan konsol di atas tetap ada */ }
+    }
+
+    /**
+     * Jalankan mode preview SESUDAH status permukaannya jelas.
+     *
+     * Ini badan `onWebviewReady`, dipisah supaya keputusannya bisa diuji lewat
+     * callback yang sama yang dipasang produk, bukan lewat salinannya.
+     *
+     * @returns {Promise<boolean>} true bila cabang modenya benar-benar dijalankan.
+     */
+    function _startPreviewMode(webview, isCustomEngine) {
+        return _confirmPreviewSurface(webview).then(function (status) {
+            if (!_previewSurfaceStillCurrent(webview)) {
+                console.warn('[Preview] Jawaban pendaftaran diabaikan: webview-nya sudah diganti ' +
+                    'atau dilepas sebelum jawabannya datang.');
+                return false;
+            }
+            if (status.state === SURFACE_FAILED) {
+                _reportPreviewNotStarted(status, webview);
+                return false;
+            }
+            if (status.state === SURFACE_UNMANAGED) {
+                // Tulisannya sudah tertahan, jadi progres pemain aman dan preview
+                // boleh jalan. Yang belum aman umur identitasnya, dan itu masalah
+                // window BERIKUTNYA, bukan preview ini.
+                console.warn('[Preview] Permukaan preview terlindungi tetapi lifecycle-nya ' +
+                    'tidak terpantau: ' + status.message + ' (webContents ' + status.webContentsId + ').');
+            }
+
+            if (isCustomEngine) {
+                // Chapter pakai player.html sendiri → render lewat engine itu (jujur).
+                _drivePlayerPreviewToScene();
+                _driveCustomPreview(webview);
+                return true;
+            }
+            var mode = (_playerPreviewFrame && _playerPreviewFrame.getMode) ? _playerPreviewFrame.getMode() : 'live';
+            if (mode === 'live') {
+                // LIVE = playthrough interaktif: engine loop asli (main) menggerakkan
+                // webview ini lewat set-chapter-context. Kartu judul (command boot) &
+                // scene lain benar-benar tampil, klik memajukan cerita, persis gameplay.
+                _startPlaythrough(webview);
+                return true;
+            }
+            // PER-SCENE = render satu payload (isPreview) lalu semat scene tertentu.
+            // Cascade theme.css disuntik DULU, baru profil (koreksi audit #3 / B1).
+            _drivePlayerPreviewToScene();
+            _tungguEnginePreviewSiap(webview).then(function (siap) {
+                if (!siap) return;
+                _suntikBasePathPreview(webview);
+                return Promise.all([_injectPreviewThemeCss(webview), _muatLangkahScript(true)])
+                    .then(function () { _kirimKeEnginePreview(webview, _effectiveForPreview()); });
+            });
+            return true;
+        });
+    }
+
     function _tungguEnginePreviewSiap(webview) {
         if (!webview) return Promise.resolve(false);
         // Penandanya HARUS sesuatu yang hanya ada SESUDAH init.js selesai — di
@@ -4388,6 +4558,11 @@
 
     var _playerPreviewNovel = null;
     var _playerPreviewEngineURL = null;
+    // Target yang jadi dasar frame preview yang sedang hidup. Novel dan URL engine
+    // saja tidak cukup: dua target bisa memakai berkas player yang sama persis
+    // (Global dan chapter tanpa player.html sendiri) sementara CHAPTER yang diputar
+    // playthrough tetap berbeda.
+    var _playerPreviewTarget = null;
 
 
     // FB5: player yang BENAR-BENAR dipakai runtime, resolusi sama dgn engine —
@@ -4846,6 +5021,29 @@
         }
     })();
 
+    /**
+     * Preview Live: muat ulang webview, atau biarkan yang sedang berjalan?
+     *
+     * Dipisah dari pemakainya karena syarat inilah yang pernah salah, dan salahnya
+     * tak kelihatan dari dalam kalimat if. Aturannya:
+     *
+     * - Bukan mode Live, atau engine custom sejati: bukan urusan fungsi ini. Custom
+     *   menggerakkan dirinya sendiri lewat bridge, per-scene merender satu payload.
+     * - Tak ada playthrough berjalan: muat ulang, supaya onWebviewReady memutar dari
+     *   awal dengan engine bersih dan tanpa dobel-load extension.
+     * - Ada playthrough berjalan: BIARKAN. Kreator mungkin sedang menyusuri cerita,
+     *   dan panggilan initPlayerPreview yang tak ada hubungannya tak boleh
+     *   melemparnya balik ke baris pertama.
+     * - Kecuali targetnya sendiri yang berganti. Chapter yang diputar dikunci sekali
+     *   saat _startPlaythrough dan tak pernah dibaca ulang, jadi playthrough lama
+     *   akan terus memutar chapter LAMA berapa kali pun kreator mengklik chapter
+     *   lain di sidebar.
+     */
+    function _liveNeedsReload(mode, isCustomEngine, playthroughActive, targetChanged) {
+        if (mode !== 'live' || isCustomEngine) return false;
+        return !playthroughActive || targetChanged;
+    }
+
     function initPlayerPreview() {
         _hitungRender.initPreview++;
         var container = document.getElementById('player-preview-frame');
@@ -4855,6 +5053,10 @@
         // Bongkar frame lama bila NOVEL atau ENGINE (global ↔ player.html chapter) berganti.
         var novelChanged = _playerPreviewFrame && _playerPreviewNovel !== (window.currentlyEditingNovel || '');
         var engineChanged = _playerPreviewFrame && _playerPreviewEngineURL !== desiredURL;
+        // Target berganti tanpa berkas engine ikut berganti, mis. Global ke chapter
+        // yang sama-sama memakai player global. URL-nya identik sehingga frame memang
+        // tak perlu dibongkar; yang wajib diulang adalah playthrough-nya.
+        var targetChanged = _playerPreviewFrame && _playerPreviewTarget !== _activePlayerTarget;
         if (novelChanged || engineChanged) {
             _stopPlaythrough();   // playthrough lama pegang state engine — bebaskan sebelum bongkar
             try { _playerPreviewFrame.destroy(); } catch (e) { /* ignore */ }
@@ -4863,17 +5065,22 @@
         if (_playerPreviewFrame) {
             _renderPreviewScopeBadge();   // scope bisa berubah walau URL sama (Global ↔ chapter tanpa player.html)
             // Playthrough dihentikan saat MENINGGALKAN view (jaga state engine dari
-            // bentrok dgn preview tab Story). Saat panel dibuka lagi di mode Live,
-            // muat ulang webview supaya onWebviewReady MEMUTAR ULANG dari awal
-            // (engine bersih, tanpa dobel-load extension).
+            // bentrok dgn preview tab Story). Kapan tepatnya jalur muat-ulang di
+            // bawah ini terbuka: lihat _liveNeedsReload.
             var wvExisting = _playerPreviewFrame.getWebview && _playerPreviewFrame.getWebview();
             var modeExisting = _playerPreviewFrame.getMode ? _playerPreviewFrame.getMode() : 'live';
-            if (modeExisting === 'live' && !_activeChapterPlayerIsCustom() && !_playthroughActive && wvExisting && wvExisting.reload) {
+            if (wvExisting && wvExisting.reload &&
+                _liveNeedsReload(modeExisting, _activeChapterPlayerIsCustom(), _playthroughActive, targetChanged)) {
+                _stopPlaythrough();   // idempoten; lepas state chapter pinjaman target lama
+                _playerPreviewTarget = _activePlayerTarget;
                 try { wvExisting.reload(); } catch (e) { /* webview belum siap */ }
                 return;
             }
+            _playerPreviewTarget = _activePlayerTarget;
             // Per-scene / custom: naskah bisa berubah di tab Story sejak terakhir
             // dilihat. Periksa berkasnya; kirim ulang HANYA bila memang berubah.
+            // Entri contoh yang dikirim ikut target lewat kunci _langkahScript, jadi
+            // pergantian target tertangani di jalur ini tanpa memuat ulang webview.
             _muatLangkahScript().then(function (berubah) {
                 if (berubah) _kirimLangkahKePreview();
             });
@@ -4881,6 +5088,7 @@
         }
         _playerPreviewNovel = window.currentlyEditingNovel || '';
         _playerPreviewEngineURL = desiredURL;
+        _playerPreviewTarget = _activePlayerTarget;
 
         // Shim chapter DIGERAKKAN JALUR GLOBAL (bukan bridge) — lihat FB4.
         var isCustomEngine = _activeChapterPlayerIsCustom();
@@ -4952,29 +5160,11 @@
                 _pcPreviewShownSceneId = null;
                 _applyPlayerPreviewHighlight();
                 _pcInjectSceneReporter(webview);
-                if (isCustomEngine) {
-                    // Chapter pakai player.html sendiri → render lewat engine itu (jujur).
-                    _drivePlayerPreviewToScene();
-                    _driveCustomPreview(webview);
-                    return;
-                }
-                var mode = (_playerPreviewFrame && _playerPreviewFrame.getMode) ? _playerPreviewFrame.getMode() : 'live';
-                if (mode === 'live') {
-                    // LIVE = playthrough interaktif: engine loop asli (main) menggerakkan
-                    // webview ini lewat set-chapter-context. Kartu judul (command boot) &
-                    // scene lain benar-benar tampil, klik memajukan cerita — persis gameplay.
-                    _startPlaythrough(webview);
-                } else {
-                    // PER-SCENE = render satu payload (isPreview) lalu semat scene tertentu.
-                    // Cascade theme.css disuntik DULU, baru profil (koreksi audit #3 / B1).
-                    _drivePlayerPreviewToScene();
-                    _tungguEnginePreviewSiap(webview).then(function (siap) {
-                        if (!siap) return;
-                        _suntikBasePathPreview(webview);
-                        return Promise.all([_injectPreviewThemeCss(webview), _muatLangkahScript(true)])
-                            .then(function () { _kirimKeEnginePreview(webview, _effectiveForPreview()); });
-                    });
-                }
+                // Cabang mode dijalankan HANYA kalau status permukaannya memadai.
+                // Dulu hasil konfirmasinya tidak dibaca sama sekali: preview yang
+                // pendaftarannya gagal tetap menyalakan interpreter, dan satu-satunya
+                // jejaknya baris error di konsol yang tidak dilihat siapa pun.
+                return _startPreviewMode(webview, isCustomEngine);
             }
         });
         _playerPreviewFrame.mount();
@@ -5219,6 +5409,7 @@
         // menyangka frame lama masih sah (initPlayerPreview membandingkan keduanya).
         _playerPreviewEngineURL = null;
         _playerPreviewNovel = null;
+        _playerPreviewTarget = null;
     }
 
     // Export for use by other modules
@@ -5246,8 +5437,8 @@
         // Keduanya sekarang ditentukan Template (file player.html + theme.css) —
         // menampilkannya lagi di sini = sumbu ganda ("milih 2 kali", keluhan user).
         // Yang tersisa MURNI perilaku permukaan cerita, konsisten dengan tab
-        // Perilaku Global: Auto Mode + Sprite Slots. Ini tak bisa ditulis dalam CSS,
-        // jadi memang tetap config JSON.
+        // Perilaku Global: Auto Mode, Skip Mode, dan Sprite Slots. Ini tak bisa
+        // ditulis dalam CSS, jadi memang tetap config JSON.
         el.innerHTML =
             '<p class="field-hint" style="margin-top: 0; margin-bottom: 14px;">Warna &amp; gaya dialog chapter ini ' +
                 'diatur di tab <strong>Template</strong> &amp; <strong>Tampilan</strong>. Di sini hanya perilaku.</p>' +
@@ -5255,6 +5446,8 @@
             '<div style="display: flex; gap: 24px; align-items: flex-end; flex-wrap: wrap;">' +
                 '<label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">' +
                     '<input type="checkbox" class="chapter-cfg-auto" data-chapter="' + chapterName + '" ' + (cfg.restrictions && cfg.restrictions.autoMode !== false ? 'checked' : '') + '> Izinkan Auto Mode</label>' +
+                '<label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">' +
+                    '<input type="checkbox" class="chapter-cfg-skip" data-chapter="' + chapterName + '" ' + (cfg.restrictions && cfg.restrictions.skipMode !== false ? 'checked' : '') + '> Izinkan Skip Mode</label>' +
                 '<div><label class="editor-field-label">Sprite Slots</label>' +
                     '<input type="number" class="chapter-cfg-spriteSlots" data-chapter="' + chapterName + '" min="1" max="10" value="' + (cfg.spriteSlots || 5) + '" style="width: 90px; padding: 8px; background: #333; color: white; border: 1px solid #555; border-radius: 4px;"></div>' +
             '</div>';
@@ -5315,14 +5508,16 @@
         // Cek "identik dengan global" WAJIB mencakup restrictions (audit H5) —
         // kalau tidak, override yang cuma beda autoMode memicu dua peringatan
         // yang saling membantah ("identik" + "Auto Mode dimatikan").
-        // skipMode sengaja diabaikan: mati di runtime, tak pernah berefek.
         var globalAuto = (globalProfile.restrictions || {}).autoMode !== false;
         var cfgAuto = (cfg.restrictions || {}).autoMode !== false;
+        var globalSkip = (globalProfile.restrictions || {}).skipMode !== false;
+        var cfgSkip = (cfg.restrictions || {}).skipMode !== false;
         if (cfg.playerTheme && cfg.playerTheme === (globalProfile.playerTheme || 'default') &&
             cfg.dialogueStyle && cfg.dialogueStyle === (globalProfile.dialogueStyle || 'bottom-bar') &&
             (cfg.spriteSlots || 5) === (globalProfile.spriteSlots || 5) &&
             !cfg.customCSS &&
-            cfgAuto === globalAuto) {
+            cfgAuto === globalAuto &&
+            cfgSkip === globalSkip) {
             warnings.push('Override ini identik dengan profil global — tidak ada perubahan efektif.');
         }
 
@@ -5334,6 +5529,10 @@
             warnings.push('Auto Mode dinonaktifkan di chapter ini, padahal global mengizinkan.');
         }
 
+        if (globalSkip && !cfgSkip) {
+            warnings.push('Skip Mode dinonaktifkan di chapter ini, padahal global mengizinkan.');
+        }
+
         return warnings.length > 0 ? warnings.join(' | ') : '';
     }
 
@@ -5342,8 +5541,8 @@
         var container = document.getElementById('chapter-config-list');
         if (!container) return;
 
-        // Hanya perilaku (Auto Mode + Sprite Slots) yang tersisa di kartu — handler
-        // Tema/Gaya/atmosfer DIBUANG bersama widget-nya (FB10).
+        // Hanya perilaku (Auto Mode, Skip Mode, Sprite Slots) yang tersisa di kartu.
+        // Handler Tema/Gaya/atmosfer DIBUANG bersama widget-nya (FB10).
         container.addEventListener('change', function (e) {
             var ch = e.target.dataset.chapter;
             var hc = getHubConfig();
@@ -5353,6 +5552,9 @@
             if (e.target.classList.contains('chapter-cfg-auto')) {
                 if (!cfg.restrictions) cfg.restrictions = {};
                 cfg.restrictions.autoMode = e.target.checked;
+            } else if (e.target.classList.contains('chapter-cfg-skip')) {
+                if (!cfg.restrictions) cfg.restrictions = {};
+                cfg.restrictions.skipMode = e.target.checked;
             } else if (e.target.classList.contains('chapter-cfg-spriteSlots')) {
                 cfg.spriteSlots = parseInt(e.target.value) || 5;
             }

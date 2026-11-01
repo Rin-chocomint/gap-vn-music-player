@@ -3417,6 +3417,262 @@
             min-height: 1em;
         }
 
+        /* Drawer rencana rename. Lebih lebar daripada drawer aset karena isinya
+           tabel sebelum/sesudah, dan tabel yang dipaksa muat di 300px berubah
+           menjadi kolom satu huruf. */
+        #rename-preview-drawer {
+            flex: 0 0 440px;
+            min-height: 0;
+            display: none;
+            flex-direction: column;
+            background: #161616;
+            border-left: 1px solid #2d2d2d;
+        }
+
+        #script-canvas-row.rename-preview-open > #rename-preview-drawer {
+            display: flex;
+        }
+
+        .rename-preview-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 10px 12px;
+            background: #131313;
+            border-bottom: 1px solid #2d2d2d;
+            flex-shrink: 0;
+        }
+
+        .rename-preview-head h3 {
+            margin: 0;
+            font-size: 0.95em;
+        }
+
+        .rename-preview-close {
+            background: none;
+            border: none;
+            color: #888;
+            font-size: 1.3em;
+            cursor: pointer;
+            line-height: 1;
+        }
+
+        .rename-preview-close:hover {
+            color: #ddd;
+        }
+
+        .rename-preview-body {
+            padding: 12px;
+            overflow-y: auto;
+            flex: 1 1 auto;
+            min-height: 0;
+        }
+
+        .rename-preview-lede {
+            margin: 0 0 10px;
+            font-size: 0.82em;
+            color: #9a9a9a;
+            line-height: 1.5;
+        }
+
+        .rename-preview-source-line {
+            margin: 0 0 8px;
+            font-size: 0.8em;
+            color: #8a8a8a;
+            line-height: 1.5;
+        }
+
+        .rename-preview-warn {
+            margin: 0 0 8px;
+            padding: 8px 10px;
+            border-left: 3px solid #d8a129;
+            background: #241f12;
+            color: #e2c07a;
+            font-size: 0.8em;
+            line-height: 1.5;
+        }
+
+        .rename-preview-form {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+            gap: 6px;
+            margin-bottom: 10px;
+        }
+
+        .rename-preview-form label {
+            font-size: 0.78em;
+            color: #9a9a9a;
+        }
+
+        .rename-preview-actions {
+            display: flex;
+            gap: 8px;
+            margin-top: 4px;
+        }
+
+        .rename-preview-run,
+        .rename-preview-secondary {
+            padding: 7px 12px;
+            border-radius: 4px;
+            border: 1px solid #2d2d2d;
+            cursor: pointer;
+            font-size: 0.82em;
+        }
+
+        .rename-preview-run {
+            background: #1cccae;
+            border-color: #1cccae;
+            color: #06231e;
+            font-weight: 600;
+        }
+
+        .rename-preview-secondary {
+            background: #1c1c1c;
+            color: #bdbdbd;
+        }
+
+        .rename-preview-status {
+            margin: 0 0 10px;
+            font-size: 0.8em;
+            color: #8a8a8a;
+            min-height: 1em;
+        }
+
+        .rename-preview-status.is-error {
+            color: #ef7676;
+        }
+
+        .rename-operation-panel {
+            margin: 12px 0;
+            padding: 10px;
+            border: 1px solid #2d2d2d;
+            border-radius: 4px;
+            background: #151515;
+        }
+
+        .rename-operation-panel h4 {
+            margin: 0 0 7px;
+            font-size: 0.84em;
+            color: #d6d6d6;
+        }
+
+        .rename-operation-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 7px;
+            margin-top: 7px;
+        }
+
+        .rename-operation-actions button:disabled {
+            opacity: 0.48;
+            cursor: not-allowed;
+        }
+
+        .rename-decision-wrap {
+            margin-top: 8px;
+        }
+
+        .rename-decision-wrap label {
+            display: block;
+            margin-bottom: 4px;
+            font-size: 0.78em;
+            color: #e2c07a;
+        }
+
+        .rename-recovery-panel {
+            margin-top: 10px;
+            padding-top: 9px;
+            border-top: 1px solid #2d2d2d;
+        }
+
+        .rename-recovery-item {
+            margin-top: 7px;
+            font-size: 0.78em;
+            color: #d5b2b2;
+        }
+
+        .rename-recovery-item button {
+            margin-top: 5px;
+        }
+
+        .rename-preview-verdict {
+            padding: 10px;
+            border-radius: 4px;
+            background: #1b1b1b;
+            border-left: 3px solid #3a3a3a;
+            margin-bottom: 12px;
+        }
+
+        .rename-preview-verdict.is-siap {
+            border-left-color: #1cccae;
+        }
+
+        .rename-preview-verdict.is-tidak-aman {
+            border-left-color: #ef7676;
+        }
+
+        .rename-preview-subject,
+        .rename-preview-verification {
+            margin: 6px 0 0;
+            font-size: 0.82em;
+            color: #9a9a9a;
+            line-height: 1.5;
+            word-break: break-word;
+        }
+
+        .rename-preview-section {
+            margin-bottom: 14px;
+        }
+
+        .rename-preview-section h4 {
+            margin: 0 0 6px;
+            font-size: 0.82em;
+            color: #cfcfcf;
+        }
+
+        .rename-preview-note {
+            margin: 0 0 8px;
+            font-size: 0.8em;
+            color: #8a8a8a;
+            line-height: 1.5;
+        }
+
+        .rename-preview-limits {
+            margin: 0;
+            padding-left: 18px;
+            font-size: 0.78em;
+            color: #8a8a8a;
+            line-height: 1.5;
+        }
+
+        /* Tabel boleh melebar sendiri dan digeser mendatar. Memaksanya muat
+           membuat nama simbol terpotong, dan nama yang terpotong persis
+           informasi yang sedang diperiksa kreator. */
+        .rename-preview-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.76em;
+            display: block;
+            overflow-x: auto;
+        }
+
+        .rename-preview-table th,
+        .rename-preview-table td {
+            border: 1px solid #2d2d2d;
+            padding: 4px 6px;
+            text-align: left;
+            vertical-align: top;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+
+        .rename-preview-table th {
+            background: #1b1b1b;
+            color: #bdbdbd;
+            font-weight: 600;
+        }
+
         #chapter-asset-explorer {
             flex: 0 0 300px;
             min-height: 0;

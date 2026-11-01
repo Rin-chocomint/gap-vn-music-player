@@ -116,6 +116,15 @@ VN.Utils = {
      */
     resolveDirtyDecision: async function(options) {
         options = options || {};
+        // Gerbang ini juga pintu navigasi dokumen yang BERSIH (pindah chapter,
+        // ganti bahasa), jadi transaksi chapter yang sedang ditulis diperiksa
+        // sebelum pertanyaan dirty. Lihat VN.Documents.holdForTransaction().
+        const held = VN.Documents && typeof VN.Documents.transactionHold === 'function'
+            ? VN.Documents.transactionHold() : null;
+        if (held) {
+            if (typeof showNotification === 'function') showNotification(held, 'error');
+            return false;
+        }
         const dirty = typeof options.isDirty === 'function'
             ? !!options.isDirty()
             : !!options.dirty;
@@ -126,7 +135,12 @@ VN.Utils = {
             const decision = await VN.Utils.showDirtyDecision(
                 options.message || 'Ada perubahan yang belum disimpan.'
             );
-            if (decision === 'discard') return true;
+            if (decision === 'discard') {
+                // Pemanggil yang punya cadangan untuk draft ini (mis. journal draft
+                // naskah) membuangnya di sini, pada keputusan itu sendiri.
+                if (typeof options.onDiscard === 'function') options.onDiscard();
+                return true;
+            }
             if (decision !== 'save') return false;
             if (typeof options.saveAction !== 'function') return false;
             return (await options.saveAction()) === true;
@@ -275,3 +289,35 @@ window.showNotification = VN.Utils.showNotification;
 window.showConfirmation = VN.Utils.showConfirmation;
 window.showPrompt = VN.Utils.showPrompt;
 window.escapeHtml = VN.Utils.escapeHtml;
+
+// Layanan navigasi engine (vn-engine/story-navigation.js), dimuat sekali untuk
+// SEMUA modul editor: lint, graph, dan penyedia data dropdown.
+//
+// Rumahnya satu supaya aturan target tidak punya salinan kedua, dan supaya tidak
+// ada tiga fungsi `_storyNavigation()` bernama sama di realm yang sama saling
+// menimpa tergantung urutan muat.
+//
+// Cache-nya objek dengan nilai awal, bukan `var x;` telanjang yang mengandalkan
+// `undefined` sebagai penanda "belum dicoba": salah satu harness test menjawab
+// pembacaan global yang belum pernah di-assign dengan elemen tiruan, jadi penanda
+// itu tidak pernah cocok dan hasil tiruannya terpakai sebagai modul.
+VN._navCache = { tried: false, mod: null };
+VN.storyNavigation = function () {
+    if (VN._navCache.tried) return VN._navCache.mod;
+    VN._navCache.tried = true;
+    try {
+        var modul = require(path.join(__dirname, '..', '..', 'vn-engine', 'story-navigation.js'));
+        // Kemampuannya yang diperiksa, bukan sekadar "ada isinya".
+        var lengkap = modul
+            && typeof modul.collectSymbols === 'function'
+            && typeof modul.resolveTarget === 'function'
+            && typeof modul.collectReferences === 'function'
+            && typeof modul.classifyReference === 'function';
+        VN._navCache.mod = lengkap ? modul : null;
+        if (!lengkap) console.warn('[VN Editor] story-navigation tidak lengkap, pemeriksaan target dilewati.');
+    } catch (e) {
+        VN._navCache.mod = null;
+        console.warn('[VN Editor] story-navigation tak tersedia, pemeriksaan target dilewati:', e.message);
+    }
+    return VN._navCache.mod;
+};

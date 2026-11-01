@@ -323,7 +323,13 @@
                                 <button id="toggle-chapter-assets" class="header-tool-btn"
                                     title="Buka/tutup daftar aset chapter yang sedang dibuka" disabled aria-expanded="false" aria-controls="chapter-asset-explorer">Aset Chapter</button>
                                 <button id="open-translation-editor-btn" class="header-tool-btn"
-                                    title="Kelola terjemahan konten chapter yang sedang dibuka (script.<kode>.json)" disabled>Terjemahan</button>
+                                    title="Kelola terjemahan chapter yang sedang dibuka: overlay berbasis ID dan tabel legacy script.<kode>.json" disabled>Terjemahan</button>
+                                <!-- Rename simbol berlaku pada satu chapter beserta seluruh berkas
+                                     terjemahannya, jadi pintunya di sini. Undo/Redo rename hidup di
+                                     drawer ini dan sengaja terpisah dari Undo ketikan naskah di kanan. -->
+                                <button id="open-rename-preview-btn" class="header-tool-btn"
+                                    title="Lihat rencana penggantian nama label atau phase pada versi tersimpan chapter ini"
+                                    disabled aria-expanded="false" aria-controls="rename-preview-drawer">Rename Simbol</button>
                                 <button id="undo-script-btn" class="controls-bar-history-btn" title="Undo (Ctrl+Z)" disabled>&#8630; Undo</button>
                                 <button id="redo-script-btn" class="controls-bar-history-btn" title="Redo (Ctrl+Shift+Z / Ctrl+Y)" disabled>Redo &#8631;</button>
                             </div>
@@ -356,6 +362,58 @@
                                     <p class="chapter-asset-empty">Aset untuk chapter ini akan muncul di sini.</p>
                                 </div>
                             </aside>
+
+                            <!-- Drawer, bukan view: naskahnya tetap ter-mount di sebelah kiri.
+                                 Panel yang mengambil alih kanvas akan menyembunyikan draft yang
+                                 sedang disunting, dan kreator tidak punya cara melihat bahwa
+                                 draftnya masih ada. -->
+                            <aside id="rename-preview-drawer" aria-label="Rencana rename simbol">
+                                <div class="rename-preview-head">
+                                    <h3>Rename Simbol</h3>
+                                    <button id="close-rename-preview" class="rename-preview-close" title="Tutup panel rencana rename">&times;</button>
+                                </div>
+                                <div class="rename-preview-body">
+                                    <p class="rename-preview-lede">Rencana dan penerapan selalu memakai versi
+                                        tersimpan. Simpan draft naskah atau terjemahan terlebih dahulu; Undo/Redo
+                                        di panel ini membalik transaksi rename lintas dokumen, bukan ketikan editor.</p>
+                                    <div id="rename-preview-source"></div>
+                                    <div class="rename-preview-form">
+                                        <label for="rename-symbol-select">Deklarasi</label>
+                                        <select id="rename-symbol-select" class="script-input"></select>
+                                        <label for="rename-new-name">Nama baru</label>
+                                        <input type="text" id="rename-new-name" class="script-input"
+                                            placeholder="Nama pengganti..." autocomplete="off">
+                                        <div class="rename-preview-actions">
+                                            <button type="button" id="rename-preview-btn" class="rename-preview-run">Lihat Rencana</button>
+                                            <button type="button" id="rename-preview-refresh" class="rename-preview-secondary"
+                                                title="Baca ulang berkas tersimpan lalu susun rencananya lagi">Baca Ulang</button>
+                                        </div>
+                                    </div>
+                                    <section id="rename-operation-panel" class="rename-operation-panel" aria-live="polite">
+                                        <h4>Transaksi Rename</h4>
+                                        <p id="rename-operation-summary" class="rename-preview-note">Baca rencana lalu tinjau penerapannya sebelum menulis.</p>
+                                        <div id="rename-decision-wrap" class="rename-decision-wrap" hidden>
+                                            <label for="rename-risk-decision">Referensi yang tidak dapat dipastikan</label>
+                                            <select id="rename-risk-decision" class="script-input">
+                                                <option value="">Pilih keputusan…</option>
+                                                <option value="accept-unverifiable">Tetap terapkan dengan batas yang dijelaskan</option>
+                                            </select>
+                                        </div>
+                                        <div class="rename-operation-actions">
+                                            <button type="button" id="rename-begin-review-btn" class="rename-preview-secondary" disabled>Tinjau Penerapan</button>
+                                            <button type="button" id="rename-apply-btn" class="rename-preview-run" disabled>Terapkan Rename</button>
+                                        </div>
+                                        <div class="rename-operation-actions">
+                                            <button type="button" id="rename-undo-btn" class="rename-preview-secondary" disabled>Undo Rename</button>
+                                            <button type="button" id="rename-redo-btn" class="rename-preview-secondary" disabled>Redo Rename</button>
+                                            <button type="button" id="rename-inspect-btn" class="rename-preview-secondary">Periksa Riwayat</button>
+                                        </div>
+                                        <div id="rename-recovery-panel" class="rename-recovery-panel" hidden></div>
+                                    </section>
+                                    <p id="rename-preview-status" class="rename-preview-status"></p>
+                                    <div id="rename-preview-result"></div>
+                                </div>
+                            </aside>
                         </div>
                     </div>
 
@@ -369,7 +427,33 @@
                                 <button id="trans-back-btn" class="header-tool-btn" title="Kembali ke naskah chapter ini">← Naskah</button>
                             </div>
                         </div>
-                        <div id="translation-body" class="translation-body"></div>
+                        <!-- Dua bagian dalam satu area gulir. Overlay berbasis ID diisi
+                             translationOverlayPanel.js; tabel legacy di bawahnya tetap milik
+                             translationEditor.js, yang mengganti seluruh isi #translation-body
+                             tiap dimuat. Karena itu panel overlay sengaja di LUAR elemen itu. -->
+                        <div class="translation-body">
+                            <section id="trans-overlay-panel" aria-label="Overlay terjemahan berbasis ID">
+                                <h4>Overlay terjemahan (berbasis ID)</h4>
+                                <p class="trans-note">Overlay disimpan terpisah di locales/&lt;kode&gt;.overlay.json dan
+                                    dipakai engine untuk player global dan engine-shim. Custom player penuh masih
+                                    membaca berkas legacy script.&lt;kode&gt;.json pada tabel di bawah. Ekspor, impor,
+                                    dan diagnosis memakai naskah sumber yang tersimpan di disk.</p>
+                                <div class="trans-langbar">
+                                    <label for="trans-overlay-lang" class="trans-langbar-label">Bahasa overlay</label>
+                                    <input type="text" id="trans-overlay-lang" class="script-input" list="trans-overlay-known-langs"
+                                        placeholder="kode ISO: en, ja, ko…" maxlength="5" autocomplete="off">
+                                    <datalist id="trans-overlay-known-langs"></datalist>
+                                    <button type="button" id="trans-overlay-open" class="trans-add-btn">Buka overlay</button>
+                                    <button type="button" id="trans-overlay-export" class="trans-confirm-btn" disabled>Ekspor bahan…</button>
+                                    <button type="button" id="trans-overlay-import" class="trans-cancel-btn" disabled>Impor hasil terjemahan…</button>
+                                </div>
+                                <div id="trans-overlay-state"></div>
+                                <p id="trans-overlay-status" class="trans-note" aria-live="polite"></p>
+                                <div id="trans-overlay-review"></div>
+                            </section>
+                            <h4>Tabel legacy (script.&lt;kode&gt;.json)</h4>
+                            <div id="translation-body"></div>
+                        </div>
                     </div>
 
                     <!-- View: Struktur Chapter (chapters.json) — dibuka dari tombol
@@ -760,7 +844,6 @@
 
                                 <!-- Section: Restriksi — baris ringkas "Perilaku Pemain" -->
                                 <div id="player-section-restrictions" class="player-section" style="display: none;">
-                                    <!-- (Label Skip Mode tersembunyi dihapus — skipMode mati di runtime; audit H6/H8.) -->
                                     <h3>Perilaku Cerita</h3>
                                     <p class="field-hint" style="margin-bottom: 14px;">Setelan <strong>permukaan
                                         cerita</strong> — bukan tampilan. Keduanya tak bisa ditulis kreator dalam CSS,
@@ -771,6 +854,11 @@
                                             <input type="checkbox" id="pp-auto-mode" checked>
                                             <span><strong>Auto Mode</strong> — izinkan pembaca mengaktifkan
                                                 auto-advance dialog.</span>
+                                        </label>
+                                        <label class="player-behavior-toggle">
+                                            <input type="checkbox" id="pp-skip-mode" checked>
+                                            <span><strong>Skip Mode</strong>: izinkan pembaca melewati teks
+                                                dengan tombol SKIP atau menahan Ctrl.</span>
                                         </label>
                                         <div class="player-stock-field player-stock-field-narrow">
                                             <label class="editor-field-label">Sprite Slots</label>
@@ -970,8 +1058,16 @@
     <script src="vnModules/shared/diagnostics.js"></script>
     <script src="vnModules/editor/flowViz.js"></script>
     <script src="vnModules/editor/entryEditorCard.js"></script>
+    <!-- VN-07 C3G: sesi dokumen Profil/Struktur Chapter. Baseline terbitan main yang
+         wajib disebut simpan keduanya, dan jawaban flush untuk penulis lain. -->
+    <script src="vnModules/editor/editorDocumentSession.js"></script>
     <script src="vnModules/editor/novelCrud.js"></script>
     <script src="vnModules/editor/assetManager.js"></script>
+    <!-- VN-07 C1: panel "Lihat pemakaian" pengelola aset (baca-saja). -->
+    <script src="vnModules/editor/assetUsagePanel.js"></script>
+    <!-- VN-07 C3F: alihkan rujukan ke aset lain, riwayat Undo, dan pemulihan.
+         Penulisan dan persetujuannya milik main (asset-reference-editor-ipc.js). -->
+    <script src="vnModules/editor/assetReferencePanel.js"></script>
     <script src="vnModules/editor/previewFrame.js"></script>
     <!-- Mesin editor kode (highlight + logika ketikan) dipakai tab Code panel VN
          Player. hubCodeEditor.js sendiri hidup di jendela terpisah, jadi hanya
@@ -992,7 +1088,16 @@
     <script src="vnModules/editor/novelViewportEditor.js"></script>
     <script src="vnModules/editor/novelRpcEditor.js"></script>
     <script src="vnModules/editor/translationEditor.js"></script>
+    <script src="vnModules/editor/translationOverlayPanel.js"></script>
+    <script src="vnModules/editor/renamePreview.js"></script>
+    <!-- VN-07 A: cadangan dan pemulihan draft naskah. Hook-nya dipanggil
+         scriptEditor.js dan editorToolbar.js saat dijalankan, jadi cukup dimuat
+         sebelum chapter pertama dibuka. -->
+    <script src="vnModules/editor/scriptDraftRecovery.js"></script>
     <script src="vnModules/editor/inspectorPanel.js"></script>
+    <!-- VN-07 B: dokumen naskah (isi, revision, baseline, history). scriptEditor.js
+         membuat instance-nya saat dimuat, jadi wajib lebih dulu. -->
+    <script src="vnModules/editor/scriptDocumentStore.js"></script>
     <script src="vnModules/editor/scriptEditor.js"></script>
     <!-- Flow Visualization Modal -->
     <div id="flow-visualization-modal" class="modal-overlay" style="z-index: 6000;"

@@ -1032,21 +1032,57 @@
         }
 
         // refresh untuk dropdown
-        function updateAllJumpTargetDropdowns() {
-            console.log('[Updater] Memperbarui semua dropdown target lompatan...');
+        // Nama simbol untuk isi dropdown, diambil dari inventaris bersama supaya
+        // daftar yang ditawarkan ke kreator memakai definisi simbol yang sama dengan
+        // runtime, lint, dan graph.
+        //
+        // Biayanya bukan tambahan: collectScriptDataFromEditor() sudah dipanggil tiap
+        // ~280ms untuk snapshot undo pada setiap ketikan, sementara fungsi ini cuma
+        // jalan pada perubahan struktural (tambah/hapus/rename label, muat chapter).
+        //
+        // Kalau layanan atau dokumennya tak tersedia, penyisiran DOM lama dipakai
+        // sebagai cadangan: dropdown yang kosong jauh lebih merugikan kreator
+        // daripada dropdown yang daftarnya disusun cara lama.
+        function _namaSimbolUntukDropdown() {
+            const nav = (VN && typeof VN.storyNavigation === 'function') ? VN.storyNavigation() : null;
+            if (nav && typeof collectScriptDataFromEditor === 'function') {
+                try {
+                    const dokumen = collectScriptDataFromEditor();
+                    if (Array.isArray(dokumen)) {
+                        const symbols = nav.collectSymbols(dokumen);
+                        return {
+                            phases: symbols.phases.map(s => s.name),
+                            labels: symbols.labels.map(s => s.name),
+                            subLabels: new Set(symbols.labels.filter(s => s.isSub).map(s => s.name))
+                        };
+                    }
+                } catch (e) {
+                    console.warn('[Updater] Inventaris bersama tak terpakai, memakai penyisiran DOM:', e.message);
+                }
+            }
 
-            const allPhaseNames = Array.from(document.querySelectorAll('.phase-name-input')).map(input => input.value.trim()).filter(Boolean);
-            const subLabelNames = new Set(Array.from(document.querySelectorAll('.sub-label-name-input')).map(input => {
+            const phases = Array.from(document.querySelectorAll('.phase-name-input')).map(input => input.value.trim()).filter(Boolean);
+            const subLabels = new Set(Array.from(document.querySelectorAll('.sub-label-name-input')).map(input => {
                 const parentLabelName = input.closest('.label-group-container')?.querySelector('.label-name-input')?.value.trim();
                 return parentLabelName ? `${parentLabelName}.${input.value.trim()}` : null;
             }).filter(Boolean));
-            const allLabelNames = Array.from(document.querySelectorAll('.label-name-input, .sub-label-name-input')).map(input => {
+            const labels = Array.from(document.querySelectorAll('.label-name-input, .sub-label-name-input')).map(input => {
                 if (input.classList.contains('sub-label-name-input')) {
                     const parentLabelName = input.closest('.label-group-container')?.querySelector('.label-name-input')?.value.trim();
                     return parentLabelName ? `${parentLabelName}.${input.value.trim()}` : null;
                 }
                 return input.value.trim();
             }).filter(Boolean);
+            return { phases, labels, subLabels };
+        }
+
+        function updateAllJumpTargetDropdowns() {
+            console.log('[Updater] Memperbarui semua dropdown target lompatan...');
+
+            const _simbol = _namaSimbolUntukDropdown();
+            const allPhaseNames = _simbol.phases;
+            const subLabelNames = _simbol.subLabels;
+            const allLabelNames = _simbol.labels;
 
             // Memperbarui dropdown di akhir Fase
             document.querySelectorAll('.phase-jump-target').forEach(select => {

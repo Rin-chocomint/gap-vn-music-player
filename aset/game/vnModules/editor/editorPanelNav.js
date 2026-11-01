@@ -67,6 +67,13 @@
                             await window.saveTranslationChanges() !== true) return false;
                     }
                     return true;
+                },
+                // Buang & Lanjut atas naskah ikut membuang cadangan draft-nya, supaya
+                // perubahan yang dibuang tidak ditawarkan lagi saat chapter dibuka.
+                onDiscard: function () {
+                    if (scriptDirty && typeof window._scriptDraftDiscard === 'function') {
+                        window._scriptDraftDiscard();
+                    }
                 }
             });
         }
@@ -353,6 +360,17 @@
             currentlyEditing.novel = novelTitle;
             if (!keepWorkspace) currentlyEditing.chapter = null;
             editingNovelName.textContent = novelTitle;
+            // Sesi dokumen (VN-07 C3G) diikat sebelum Profil dan Struktur Chapter dibaca,
+            // supaya pembacaannya bisa meminta baseline. Gagal mengikat tidak menghentikan
+            // pemuatan; simpan kedua domain itu saja yang ditolak main dengan sebabnya.
+            if (!keepWorkspace && window.VNEditorSession) await window.VNEditorSession.bind(novelTitle);
+            // Sesi baru = baseline lama gugur. Struktur Chapter yang bersih dirender ulang
+            // saat dibuka lagi; yang kotor dibiarkan (draftnya tidak dibuang), dan simpannya
+            // ditolak main sampai kreator memilih memuat ulang dari disk.
+            if (!keepWorkspace && _manifestRenderedFor === novelTitle && !manifestIsDirty()) {
+                _manifestRenderedFor = null;
+                _manifestBaseline = null;
+            }
 
             // Bersihkan lint panel novel sebelumnya
             if (typeof window.clearLintPanel === 'function') window.clearLintPanel();
@@ -470,6 +488,80 @@
         // bolak-balik ke editor script — konsisten dengan view hub/profil.
         let _manifestRenderedFor = null;
         let _manifestBaseline = null;
+        // Baseline DISK (versi chapters.json + hidden/badge hub-config.json yang tampil)
+        // dipegang main lewat VNEditorSession, terpisah dari _manifestBaseline yang cuma
+        // penanda kotor isi formulir (VN-07 C3G).
+        let _manifestLoadSeq = 0;
+        let _manifestSaveInFlight = null;
+        if (window.VNEditorSession) {
+            window.VNEditorSession.registerDomain('manifest', { loaded: () => _manifestRenderedFor });
+        }
+
+        function manifestSession() {
+            return window.VNEditorSession || null;
+        }
+
+        // Penolakan yang jalan keluarnya memuat ulang dari disk: versi yang ditampilkan
+        // basi, baseline tidak ada/gugur, atau sesi editornya sudah berganti.
+        function needsManifestReload(response) {
+            return !!response && (response.conflict === true || /^(BASELINE_|SESI_EDITOR_)/.test(response.code || ''));
+        }
+
+        // Konflik dengan disk ditampilkan di atas baris, bukan menggantinya: draft tetap
+        // di layar, dan memuat ulang dari disk cuma terjadi lewat tombol eksplisit ini.
+        function showManifestConflict(message) {
+            const body = document.getElementById('manifest-body');
+            if (!body) return;
+            let box = document.getElementById('manifest-conflict');
+            if (!box) {
+                box = document.createElement('div');
+                box.id = 'manifest-conflict';
+                box.className = 'manifest-warning manifest-conflict';
+                body.insertBefore(box, body.firstChild);
+            }
+            box.textContent = '';
+            box.appendChild(document.createTextNode(message + ' '));
+            const reload = document.createElement('button');
+            reload.type = 'button';
+            reload.id = 'manifest-reload-btn';
+            reload.className = 'header-tool-btn';
+            reload.textContent = 'Muat ulang dari disk';
+            reload.addEventListener('click', async function () {
+                if (manifestIsDirty()) {
+                    const ok = await showConfirmation('Muat ulang Struktur Chapter dari disk? Perubahan yang belum disimpan ' +
+                        'di tampilan ini akan dibuang.');
+                    if (!ok) return;
+                }
+                await window.renderChapterManifestView(true, { discardDraft: true });
+            });
+            box.appendChild(reload);
+        }
+
+        // Sembunyikan/Badge yang barusan disimpan ikut ke draft Hub, supaya Simpan Hub
+        // berikutnya tidak mengembalikan nilai lama. Cuma dua kunci itu; kunci player dan
+        // perubahan Inspector yang belum disimpan di objek yang sama dibiarkan.
+        function mergeChapterMetaIntoHub(chapterMeta, folders) {
+            if (!window.hubConfig || !chapterMeta) return;
+            const hubWasClean = typeof window._hubIsDirty === 'function' && !window._hubIsDirty();
+            if (!window.hubConfig.chapterConfig || typeof window.hubConfig.chapterConfig !== 'object') {
+                window.hubConfig.chapterConfig = {};
+            }
+            const cc = window.hubConfig.chapterConfig;
+            folders.forEach((folder) => {
+                const saved = chapterMeta[folder] || {};
+                const entry = cc[folder] && typeof cc[folder] === 'object' ? cc[folder] : null;
+                if (saved.hidden !== undefined || saved.badge !== undefined) {
+                    const target = entry || (cc[folder] = {});
+                    if (saved.hidden !== undefined) target.hidden = saved.hidden; else delete target.hidden;
+                    if (saved.badge !== undefined) target.badge = saved.badge; else delete target.badge;
+                } else if (entry) {
+                    delete entry.hidden;
+                    delete entry.badge;
+                    if (!Object.keys(entry).length) delete cc[folder];
+                }
+            });
+            if (hubWasClean && typeof window._hubMarkClean === 'function') window._hubMarkClean();
+        }
 
         /**
          * Apakah baris ini punya isi di luar identitasnya (judul/folder)?
@@ -526,52 +618,64 @@
 
         window._manifestIsDirty = manifestIsDirty;
 
-        window.renderChapterManifestView = async function renderChapterManifestView(force) {
+        window.renderChapterManifestView = async function renderChapterManifestView(force, opts) {
+            opts = opts || {};
             const body = document.getElementById('manifest-body');
             const titleEl = document.getElementById('manifest-title');
             const statusEl = document.getElementById('manifest-status');
             const saveBtn = document.getElementById('manifest-save-btn');
             const delBtn = document.getElementById('manifest-delete-btn');
-            if (!body) return;
+            if (!body) return false;
 
             const esc = s => String(s === undefined || s === null ? '' : s)
                 .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
             const novel = currentlyEditing.novel;
+            const session = manifestSession();
             const kosongkanAksi = () => {
                 if (statusEl) { statusEl.textContent = ''; statusEl.classList.remove('is-active'); }
                 if (saveBtn) saveBtn.style.display = 'none';
                 if (delBtn) delBtn.style.display = 'none';
             };
-
-            if (!novel) {
+            const lupakan = () => {
                 _manifestRenderedFor = null;
                 _manifestBaseline = null;
+                if (session) session.forget('manifest');
+            };
+
+            if (!novel) {
+                lupakan();
                 body.innerHTML = '<p class="manifest-empty">Pilih novel dulu.</p>';
                 kosongkanAksi();
-                return;
+                return false;
             }
-            if (!force && _manifestRenderedFor === novel) return; // pertahankan draft
+            if (!force && _manifestRenderedFor === novel) return true; // pertahankan draft
+            // Pemuatan ulang paksa tidak pernah membuang draft diam-diam. Pemanggil yang
+            // memang ingin membuangnya (tombol Muat ulang dari disk) menyebutnya.
+            if (force && _manifestRenderedFor === novel && manifestIsDirty() && !opts.discardDraft) return false;
 
             if (titleEl) titleEl.textContent = 'Atur Chapter: ' + novel;
             body.innerHTML = '<p class="manifest-empty">Memuat…</p>';
 
-            const res = await ipcRenderer.invoke('chapter-manifest:get', { novelTitle: novel });
+            // Jawaban pemuatan yang sudah disusul pemuatan lain (atau novel lain) dibuang:
+            // baseline-nya bukan versi yang akan tampil.
+            const seq = ++_manifestLoadSeq;
+            const req = session ? session.request(novel) : undefined;
+            const res = await ipcRenderer.invoke('chapter-manifest:get', { novelTitle: novel, session: req });
+            if (seq !== _manifestLoadSeq || currentlyEditing.novel !== novel) return false;
             if (!res || !res.success) {
-                _manifestRenderedFor = null;
-                _manifestBaseline = null;
+                lupakan();
                 body.innerHTML = '<p class="manifest-empty manifest-error">Gagal membaca manifest: ' +
                     esc((res && res.message) || 'unknown') + '</p>';
                 kosongkanAksi();
-                return;
+                return false;
             }
             if (!res.chapters.length) {
-                _manifestRenderedFor = null;
-                _manifestBaseline = null;
+                lupakan();
                 body.innerHTML = '<p class="manifest-empty">Belum ada chapter di novel ini. ' +
                     'Buat dulu lewat <b>+ Tambah Chapter Baru</b>, lalu atur urutan & aksesnya di sini.</p>';
                 kosongkanAksi();
-                return;
+                return false;
             }
 
             // Urutkan tampilan mengikuti manifest yang ada (aturan sama dgn core.js);
@@ -592,8 +696,10 @@
             const rowsHTML = chapters.map(folder => {
                 const m = byFolder[folder] || {};
                 // Metadata Chapter Select (hidden/badge) disimpan di hubConfig.chapterConfig,
-                // bukan chapters.json — diedit di sini, ditulis balik saat Simpan.
-                const cc = (window.hubConfig && window.hubConfig.chapterConfig && window.hubConfig.chapterConfig[folder]) || {};
+                // bukan chapters.json. Diedit di sini, ditulis balik saat Simpan. Nilainya
+                // dari disk, pembacaan yang sama dengan baseline (bukan draft Hub di
+                // window.hubConfig): yang tampil harus versi yang diperiksa saat Simpan.
+                const cc = (res.chapterMeta && res.chapterMeta[folder]) || {};
 
                 // HIERARKI (UX-B03). Dulu tiga baris field berbobot sama, jadi mata tak
                 // punya tempat mendarat dan daftar sepuluh chapter terbaca seperti
@@ -663,11 +769,19 @@
 
             const rowsContainer = document.getElementById('manifest-rows');
             if (typeof Sortable === 'function') {
-                new Sortable(rowsContainer, { animation: 150, handle: '.manifest-drag-handle' });
+                // Urutan hasil seret bukan input/change, jadi dicatat sendiri sebagai suntingan.
+                new Sortable(rowsContainer, { animation: 150, handle: '.manifest-drag-handle',
+                    onEnd: () => { if (session) session.bump('manifest'); } });
             }
 
             _manifestRenderedFor = novel;
             markManifestClean();
+            const adopted = session ? session.adopt('manifest', novel, req, res.baseline) : false;
+            if (!adopted) {
+                showManifestConflict('Struktur Chapter ini tidak dapat disimpan karena versi disknya tidak terkonfirmasi' +
+                    (res.baselineIssue ? ' (' + res.baselineIssue.message + ')' : '') + '.');
+            }
+            return true;
         };
 
         // Aksi dipasang SEKALI ke tombol di header view (bukan tiap render).
@@ -697,8 +811,22 @@
                 }
                 const rowsContainer = document.getElementById('manifest-rows');
                 if (!rowsContainer) return false;
+                const transactionHeld = VN.Documents && typeof VN.Documents.transactionHold === 'function'
+                    ? VN.Documents.transactionHold() : null;
+                if (transactionHeld) {
+                    showNotification(transactionHeld, 'error');
+                    return false;
+                }
+                // Satu simpan per kali. Simpan kedua yang menyebut baseline yang sama
+                // memang akan ditolak main; yang ini menahannya lebih awal dengan alasan
+                // yang lebih jelas, dan ketikan baru tetap kotor untuk simpan berikutnya.
+                if (_manifestSaveInFlight) {
+                    showNotification('Penyimpanan Struktur Chapter sebelumnya masih berjalan. Tunggu sampai selesai, lalu simpan lagi.', 'error');
+                    return false;
+                }
 
                 const draft = collectManifestDraft();
+                const draftAtStart = JSON.stringify(draft);
                 const entries = draft.map(item => ({
                     folder: item.folder,
                     title: item.title,
@@ -724,32 +852,58 @@
                     };
                 });
 
+                const session = manifestSession();
+                const req = session ? session.request(novelTitle) : undefined;
+                const baseline = session ? session.baseline('manifest', novelTitle) : null;
+                const endSave = session ? session.beginSave('manifest') : () => {};
                 let result;
+                const run = VN.Utils.invokeChecked(
+                    ipcRenderer,
+                    'chapter-manifest:save',
+                    { novelTitle, entries, chapterMeta, baseline }
+                );
+                _manifestSaveInFlight = run;
                 try {
-                    result = await VN.Utils.invokeChecked(
-                        ipcRenderer,
-                        'chapter-manifest:save',
-                        { novelTitle, entries, chapterMeta }
-                    );
+                    result = await run;
                 } catch (error) {
+                    const response = error && error.response;
+                    // View yang sudah dimuat ulang selagi simpan ini berjalan bukan versi
+                    // yang ditolak; konfliknya tidak ditempel ke tampilan baru itu.
+                    if (needsManifestReload(response) && currentlyEditing.novel === novelTitle
+                        && (!session || session.baseline('manifest', novelTitle) === baseline)) {
+                        showManifestConflict(response.message || 'Struktur Chapter berubah di disk sejak dimuat.');
+                    }
                     showNotification('Gagal menyimpan struktur chapter: ' +
                         ((error && error.message) || 'operasi IPC gagal'), 'error');
                     return false;
+                } finally {
+                    if (_manifestSaveInFlight === run) _manifestSaveInFlight = null;
+                    endSave();
                 }
 
                 // Respons untuk novel lama tak boleh menyentuh novel yang kini dibuka.
                 if (currentlyEditing.novel !== novelTitle) return false;
+                // Disk sekarang berisi versi yang barusan disimpan, apa pun yang diketik
+                // selama simpan berjalan. Baseline diganti; penanda kotor tidak. Bila view
+                // sudah dimuat ulang selagi simpan berjalan, baseline dan pembanding kotor
+                // milik muatan itu, bukan milik jawaban ini.
+                const superseded = !!session && session.baseline('manifest', novelTitle) !== baseline;
+                if (session && !superseded) session.adopt('manifest', novelTitle, req, result.baseline, { replaces: baseline });
+                const adopted = session ? session.baseline('manifest', novelTitle) : null;
 
                 // Model lokal disegarkan dari nilai CANONICAL hasil commit, bukan dari
-                // tebakan renderer. Hanya `chapterConfig` yang diganti — dirty state
-                // domain Hub lain sengaja tidak disentuh.
-                if (window.hubConfig && result.chapterConfig) {
-                    window.hubConfig.chapterConfig = result.chapterConfig;
-                }
+                // tebakan renderer, dan cuma hidden/badge folder yang dikirim.
+                mergeChapterMetaIntoHub(result.chapterMeta, draft.map(item => item.folder));
 
                 showNotification(result.message || 'Struktur chapter berhasil disimpan.', 'success');
                 await refreshChapterSidebar();
-                await window.renderChapterManifestView(true);
+                if (currentlyEditing.novel !== novelTitle) return false;
+                if (superseded || (session && session.baseline('manifest', novelTitle) !== adopted)) return true;
+                // Pembanding kotor = draft yang barusan disimpan. Ketikan sesudah simpan dimulai
+                // tetap di layar dan tetap kotor terhadapnya; cuma view yang tidak disentuh
+                // selama simpan yang dirender ulang dari disk (bentuk canonical-nya).
+                _manifestBaseline = draftAtStart;
+                if (manifestSnapshot() === draftAtStart) await window.renderChapterManifestView(true);
                 return true;
             }
             window.saveChapterManifestChanges = saveChapterManifestChanges;
@@ -759,16 +913,24 @@
                 if (!currentlyEditing.novel) return;
                 const ok = await showConfirmation('Hapus chapters.json? Urutan & judul chapter kembali ke mode otomatis (alfabetis + heuristik prolog/angka).');
                 if (!ok) return;
+                const novelTitle = currentlyEditing.novel;
+                const session = manifestSession();
                 try {
                     const result = await VN.Utils.invokeChecked(
                         ipcRenderer,
                         'chapter-manifest:delete',
-                        { novelTitle: currentlyEditing.novel }
+                        { novelTitle, baseline: session ? session.baseline('manifest', novelTitle) : null }
                     );
+                    if (currentlyEditing.novel !== novelTitle) return;
                     showNotification(result.message || 'Manifest chapter berhasil dihapus.', 'success');
                     await refreshChapterSidebar();
-                    await window.renderChapterManifestView(true);
+                    // Kreator sudah memilih membuang manifest, termasuk draft di view ini.
+                    await window.renderChapterManifestView(true, { discardDraft: true });
                 } catch (error) {
+                    const response = error && error.response;
+                    if (needsManifestReload(response) && currentlyEditing.novel === novelTitle) {
+                        showManifestConflict(response.message || 'Struktur Chapter berubah di disk sejak dimuat.');
+                    }
                     showNotification('Gagal menghapus manifest chapter: ' +
                         ((error && error.message) || 'operasi IPC gagal'), 'error');
                 }

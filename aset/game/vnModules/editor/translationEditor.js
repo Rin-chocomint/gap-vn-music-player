@@ -81,7 +81,40 @@
     let _base = [];
     let _inputBaseline = null;
 
+    // Revisi milik DOKUMEN, bukan variabel global tanpa pemilik.
+    //
+    // Satu tabel terjemahan lahir dari dua berkas: naskah sumber dan berkas
+    // bahasanya. Keduanya punya revisi sendiri, dan keduanya ikut dikirim saat
+    // menyimpan. `null` di sini berarti satu hal yang tegas: berkas bahasanya
+    // memang belum ada saat tabel ini dimuat. Itu yang membuat dua penerjemah
+    // yang sama-sama membuat bahasa baru tidak bisa berdua-duanya berhasil.
+    //
+    // `_docOwner` menyimpan siapa pemilik revisi itu. Generasinya ikut naik tiap
+    // kali tabel dimuat, jadi menutup lalu membuka lagi chapter dan bahasa yang
+    // sama pun menghasilkan pemilik yang berbeda. Tanpa itu, respons pemuatan
+    // yang datang terlambat akan terlihat "masih dokumen yang sama" lalu memasang
+    // tabel, revisi, dan baseline milik pemuatan yang sudah dibatalkan.
+    let _docGeneration = 0;
+    let _docOwner = null;
+    let _sourceRevision = undefined;
+    let _langRevision = undefined;
+
+    function _dokumenMasih(pemilik) {
+        return !!pemilik && _docOwner === pemilik &&
+            currentlyEditing.novel === pemilik.novel &&
+            currentlyEditing.chapter === pemilik.chapter &&
+            _loadedChapter === pemilik.chapter &&
+            _activeLang === pemilik.lang;
+    }
+
     const el = (id) => document.getElementById(id);
+
+    // Transaksi chapter yang sedang ditulis main (VN.Documents.holdForTransaction).
+    // Simpan dan hapus dari tabel ini menunggu sampai hasilnya kembali.
+    function transactionHold() {
+        return typeof VN !== 'undefined' && VN.Documents && typeof VN.Documents.transactionHold === 'function'
+            ? VN.Documents.transactionHold() : null;
+    }
 
     function inputSnapshot() {
         return JSON.stringify(_inputs.map(input => input.value));
@@ -92,12 +125,107 @@
             inputSnapshot() !== _inputBaseline);
     }
 
+    // Salinan lokal untuk pemulihan transaksi. Ini sengaja hanya membaca kolom
+    // yang sedang ter-mount; ia tidak menyimpan atau mengubah baseline apa pun.
+    function exportTranslationDraft() {
+        if (!translationIsDirty() || !_docOwner) return null;
+        return {
+            novel: _docOwner.novel,
+            chapter: _docOwner.chapter,
+            language: _docOwner.lang,
+            rows: _rows.map((row, index) => ({
+                index: row.index,
+                source: row.base,
+                translation: _inputs[index] ? _inputs[index].value : ''
+            }))
+        };
+    }
+
+    // Keputusan yang sudah tidak menyangkut dokumen yang terbuka sekarang.
+    // Dibatalkan, bukan dialihkan: dialognya menyebut satu dokumen dengan nama dan
+    // bahasanya, dan izin yang diberikan pengguna cuma berlaku untuk yang disebut itu.
+    function _tolakKeputusanBasi(pemilik, awalan) {
+        const sebutan = pemilik
+            ? `terjemahan "${pemilik.lang}" pada chapter "${pemilik.chapter}"`
+            : 'dokumen yang tadi terbuka';
+        showNotification(
+            `${awalan}: keputusan tadi menyebut ${sebutan}, sedangkan dokumen yang terbuka ` +
+            `sekarang sudah berganti. Draft yang ada sekarang dibiarkan apa adanya. Buka lagi ` +
+            `dokumen itu kalau memang mau melanjutkannya.`,
+            'error');
+    }
+
+    // Gerbang navigasi untuk pergantian tab maupun tambah bahasa. Dua hal yang
+    // sama-sama gampang tertukar dijaga di sini, dan keduanya soal DOKUMEN MANA.
+    //
+    // Pertama, dialognya. Ia menggantung selama pengguna belum menjawab, dan selama
+    // itu chapter yang terbuka boleh berganti. Owner karena itu diikat SEKARANG,
+    // sebelum dialognya ditunggu. Membacanya sesudah jawaban tiba berarti pengguna
+    // menjawab pertanyaan tentang dokumen A sementara keputusannya dikenakan pada
+    // dokumen B: Simpan menulis isi B ke disk, dan Buang membuang draft B. Keduanya
+    // tidak bisa dibatalkan. Perbandingannya identitas objek owner, jadi menutup lalu
+    // membuka lagi chapter dan bahasa yang namanya sama persis pun sudah cukup untuk
+    // menggugurkan keputusan generasi lama.
+    //
+    // Kedua, jendela save-nya. `simpan()` membaca isi kolom sebelum await, jadi
+    // ketikan yang masuk selagi IPC berjalan memang tidak ikut terkirim dan memang
+    // tetap dirty. Itu yang benar. Yang salah: membaca `true` dari save sebagai
+    // "dokumen ini sudah aman ditinggal", lalu memuat tabel bahasa berikutnya di atas
+    // ketikan tadi tanpa satu pun pesan.
+    //
+    // Pemeriksaan owner sebelum menulis TIDAK bisa diganti dengan pemeriksaan
+    // sesudahnya: byte yang telanjur mendarat di dokumen lain tidak ditarik kembali
+    // oleh kesimpulan yang datang belakangan. Jalan pintas lain yang kelihatan
+    // menggoda dan semuanya salah: mengirim save kedua diam-diam (isi yang belum
+    // pernah dilihat penerjemah ikut mendarat di disk), menyamakan baseline dengan
+    // input terbaru (ketikannya hilang juga, cuma lewat pintu lain), dan melaporkan
+    // penulisan yang sudah berhasil sebagai kegagalan.
+    //
+    // Buang yang dokumennya masih sama tetap membuang: sisa ketikan sesudah itu
+    // memang yang diminta pengguna, jadi cuma jalur save yang diperiksa ulang.
     async function resolveTranslationDraft(nextLabel) {
-        return VN.Utils.resolveDirtyDecision({
-            dirty: translationIsDirty(),
+        const kotor = translationIsDirty();
+        const pemilikKeputusan = _docOwner;
+        let tersimpan = false;
+
+        const allowed = await VN.Utils.resolveDirtyDecision({
+            dirty: kotor,
             message: `Terjemahan "${_activeLang}" untuk "${_loadedChapter}" belum disimpan. Simpan sebelum ${nextLabel}?`,
-            saveAction: simpan
+            saveAction: async () => {
+                if (!_dokumenMasih(pemilikKeputusan)) {
+                    _tolakKeputusanBasi(pemilikKeputusan, 'Penyimpanan dibatalkan');
+                    return false;
+                }
+                tersimpan = (await simpan()) === true;
+                return tersimpan;
+            }
         });
+
+        // Tanpa dialog tidak ada keputusan yang bisa basi, dan tidak ada draft yang
+        // perlu dijaga.
+        if (!allowed || !kotor) return allowed;
+
+        if (!_dokumenMasih(pemilikKeputusan)) {
+            if (tersimpan) {
+                showNotification(
+                    `Terjemahan "${pemilikKeputusan.lang}" sudah tersimpan, tetapi dokumen yang ` +
+                    `terbuka sudah berganti sejak permintaan simpan tadi. Lanjutkan dari dokumen ` +
+                    `yang sekarang terbuka.`,
+                    'error');
+            } else {
+                _tolakKeputusanBasi(pemilikKeputusan, 'Pergantian dibatalkan');
+            }
+            return false;
+        }
+        if (tersimpan && translationIsDirty()) {
+            showNotification(
+                `Terjemahan "${pemilikKeputusan.lang}" sudah tersimpan, tetapi ada ketikan yang ` +
+                `masuk sesudah permintaan simpan dikirim. Ketikan itu masih ada di kolomnya. ` +
+                `Simpan sekali lagi sebelum ${nextLabel}.`,
+                'error');
+            return false;
+        }
+        return true;
     }
 
     function langLabel(code) {
@@ -114,10 +242,13 @@
 
         const novel = currentlyEditing.novel;
         const chapter = currentlyEditing.chapter;
+        // Pemuatan ini membatalkan pemuatan mana pun yang masih menggantung.
+        const generasi = ++_docGeneration;
 
         if (!novel || !chapter) {
             _loadedChapter = null;
             _inputBaseline = null;
+            _docOwner = null;
             if (title) title.textContent = 'Terjemahan';
             body.innerHTML = '<p class="trans-empty">Buka sebuah chapter dulu — terjemahan selalu terikat pada satu chapter.</p>';
             return;
@@ -135,6 +266,11 @@
         body.innerHTML = '<p class="trans-empty">Memuat…</p>';
 
         const listRes = await ipcRenderer.invoke('i18n:list-languages', { storyTitle: novel, chapterName: chapter });
+        // Chapter yang lambat dijawab tidak boleh menimpa chapter yang sudah
+        // dibuka sesudahnya. Yang membedakannya generasi, bukan nama chapter:
+        // berpindah ke chapter lain lalu kembali menghasilkan nama yang sama
+        // persis, dan respons lama akan mengaku sebagai miliknya.
+        if (generasi !== _docGeneration) return;
         if (!listRes || !listRes.success) {
             _loadedChapter = null;
             body.innerHTML = '<p class="trans-empty trans-error">Gagal membaca bahasa: ' +
@@ -237,16 +373,30 @@
         const tableEl = el('trans-table');
         if (!tableEl) return;
         _inputBaseline = null;
+        _docOwner = null;
+        _sourceRevision = undefined;
+        _langRevision = undefined;
 
-        if (!_activeLang) {
+        const generasi = ++_docGeneration;
+        const novelDimuat = currentlyEditing.novel;
+        const chapterDimuat = currentlyEditing.chapter;
+        const langDimuat = _activeLang;
+
+        if (!langDimuat) {
             tableEl.innerHTML = '<p class="trans-empty">Pilih atau tambah bahasa untuk mulai menerjemahkan.</p>';
             return;
         }
 
         tableEl.innerHTML = '<p class="trans-empty">Memuat…</p>';
         const res = await ipcRenderer.invoke('i18n:get-translation', {
-            storyTitle: currentlyEditing.novel, chapterName: currentlyEditing.chapter, lang: _activeLang
+            storyTitle: novelDimuat, chapterName: chapterDimuat, lang: langDimuat
         });
+        // Respons pemuatan yang sudah dibatalkan tidak memasang apa pun: bukan
+        // tabelnya, bukan revisinya, dan bukan baseline bersihnya. Yang paling
+        // mahal justru yang terakhir. Revisi milik dokumen lain yang terpasang di
+        // sini akan membuat simpan berikutnya lolos gerbang dengan versi berkas
+        // yang tidak pernah dibuka penerjemah.
+        if (generasi !== _docGeneration) return;
         if (!res || !res.success) {
             _inputBaseline = null;
             tableEl.innerHTML = '<p class="trans-empty trans-error">Gagal memuat: ' + esc(res && res.message) + '</p>';
@@ -268,6 +418,11 @@
         tableEl.innerHTML = parityWarn +
             `<p class="trans-note">${_rows.length} string dapat diterjemahkan · ${doneCount} sudah diisi. ` +
             'Kotak kosong = pakai teks sumber (fallback). Struktur (tipe/jump/kondisi/aset) tetap dari dasar.</p>' +
+            // Tabel ini bukan pintu ke overlay. Bila overlay bahasa yang sama ada,
+            // reader engine memilih overlay dan berkas legacy cuma dibaca custom player.
+            `<p class="trans-note">Tabel ini menyunting berkas legacy script.${esc(_activeLang)}.json. Bila chapter ` +
+            'punya overlay untuk bahasa yang sama, player global dan engine-shim memakai overlay itu; berkas ' +
+            'legacy tetap dipakai custom player penuh.</p>' +
             '<table class="trans-table"><thead><tr>' +
             '<th class="trans-col-idx">#</th>' +
             '<th>Sumber (script.json)</th>' +
@@ -298,6 +453,13 @@
 
         _inputBaseline = inputSnapshot();
 
+        // Dipasang paling akhir, sesudah tabelnya benar-benar berdiri. Selama
+        // pemilik dokumen belum terpasang, tombol Simpan menolak dirinya sendiri,
+        // dan itu memang jawaban yang benar untuk tabel yang gagal berdiri.
+        _sourceRevision = res.sourceRevision;
+        _langRevision = res.revision;
+        _docOwner = { novel: novelDimuat, chapter: chapterDimuat, lang: langDimuat, generation: generasi };
+
         el('trans-save-btn').addEventListener('click', simpan);
         el('trans-delete-btn').addEventListener('click', hapusBahasa);
     }
@@ -305,22 +467,72 @@
     // ---- Aksi -------------------------------------------------------------
 
     async function simpan() {
+        if (transactionHold()) {
+            showNotification(transactionHold(), 'error');
+            return false;
+        }
         // Guard pelajaran FB18: jangan menulis berkas terjemahan kalau view belum
         // benar-benar memuat chapter ini — "belum termuat" ≠ "memang kosong".
         if (!_activeLang || _loadedChapter !== currentlyEditing.chapter) {
             showNotification('Terjemahan belum termuat untuk chapter ini — buka ulang.', 'error');
             return;
         }
+        // Tabel tanpa pemilik berarti pemuatannya gagal atau dibatalkan. Isinya
+        // boleh saja terlihat wajar, tapi revisinya tidak ada, dan menyimpan tanpa
+        // revisi persis yang dilarang kontraknya.
+        if (!_docOwner || _docOwner.novel !== currentlyEditing.novel ||
+            _docOwner.chapter !== currentlyEditing.chapter || _docOwner.lang !== _activeLang) {
+            showNotification('Tabel terjemahan ini belum terikat pada dokumen yang terbuka. Buka ulang chapter-nya.', 'error');
+            return false;
+        }
         try {
             const built = buildTranslation(_base, _rows, _inputs);
+            // Identitas, revisi, dan isi yang dikirim dibaca SEBELUM await, sama
+            // seperti jalur simpan naskah: sesudah IPC selesai, kolom terjemahan
+            // dan chapter/bahasa yang terbuka sudah boleh berbeda dari yang barusan
+            // ditulis ke disk.
+            const baselineDikirim = inputSnapshot();
+            const pemilik = _docOwner;
+            const novelDikirim = pemilik.novel;
+            const chapterDikirim = pemilik.chapter;
+            const langDikirim = pemilik.lang;
             const r = await VN.Utils.invokeChecked(ipcRenderer, 'i18n:save-translation', {
-                storyTitle: currentlyEditing.novel, chapterName: currentlyEditing.chapter,
-                lang: _activeLang, scriptContent: built
+                storyTitle: novelDikirim, chapterName: chapterDikirim,
+                lang: langDikirim, scriptContent: built,
+                // Dua revisi, karena payload ini dirakit dari dua berkas. Tanpa
+                // `sourceRevision`, naskah yang teksnya sudah berubah tetap punya
+                // struktur yang sejajar, jadi parity meloloskannya dan terjemahan
+                // mendarat di baris yang isinya sudah lain.
+                baseRevision: _langRevision,
+                sourceRevision: _sourceRevision
             });
             showNotification(r.message, 'success');
-            _inputBaseline = inputSnapshot();
-            if (!_languages.includes(_activeLang)) {
-                _languages.push(_activeLang);
+            // Dua kepemilikan berbeda, jadi dua guard berbeda.
+            //
+            // Baseline input dan revisi milik satu DOKUMEN + BAHASA + generasi
+            // pemuatan. Keduanya dibandingkan dengan isi kolom yang sedang tampil,
+            // jadi keduanya hanya sah kalau tabelnya masih tabel yang tadi dikirim.
+            const chapterMasihSama = currentlyEditing.novel === novelDikirim &&
+                currentlyEditing.chapter === chapterDikirim &&
+                _loadedChapter === chapterDikirim;
+            if (_dokumenMasih(pemilik)) {
+                _inputBaseline = baselineDikirim;
+                // Revisi sesudah penulisan, supaya menyimpan dua kali berturut-turut
+                // tidak menuntut muat ulang di antaranya. Diperiksa bentuknya: respons
+                // yang tidak menyebutkannya tidak boleh menghapus revisi yang sah dan
+                // menggantinya dengan `undefined`, karena itu akan dibaca gerbang
+                // sebagai "permintaan tanpa revisi" pada simpan berikutnya.
+                if (typeof r.revision === 'string') _langRevision = r.revision;
+                if (typeof r.sourceRevision === 'string') _sourceRevision = r.sourceRevision;
+            }
+            // Daftar tab milik CHAPTER, bukan bahasa. Bahasa yang barusan ditulis ke
+            // disk memang harus muncul walau penerjemah sudah pindah tab, tapi hanya
+            // di chapter yang menerimanya. Tanpa guard ini, save chapter lama menyuntik
+            // tab ke chapter yang sekarang terbuka: tabnya mengaku ada terjemahan yang
+            // di sini tidak pernah dibuat, dan mengkliknya membuka tabel kosong yang
+            // terasa seperti terjemahan hilang.
+            if (chapterMasihSama && !_languages.includes(langDikirim)) {
+                _languages.push(langDikirim);
                 renderTabs();
             }
             return true;
@@ -331,15 +543,45 @@
     }
 
     async function hapusBahasa() {
-        if (!_activeLang) return;
-        const ok = await showConfirmation(`Hapus terjemahan "${_activeLang}" untuk chapter ini? script.${_activeLang}.json akan dihapus.`);
+        if (!_activeLang || !_docOwner) return;
+        if (transactionHold()) {
+            showNotification(transactionHold(), 'error');
+            return;
+        }
+
+        // Pemilik dan revisinya ditangkap SEBELUM dialog dibuka. Dulu keduanya
+        // dibaca sesudah konfirmasi selesai, jadi yang terhapus adalah bahasa yang
+        // kebetulan aktif saat pengguna menekan "ya", bukan bahasa yang tertulis
+        // di kalimat yang dibacanya.
+        const pemilik = _docOwner;
+        const revisiDikirim = _langRevision;
+        const ok = await showConfirmation(
+            `Hapus terjemahan "${pemilik.lang}" untuk chapter "${pemilik.chapter}"? ` +
+            `script.${pemilik.lang}.json akan dihapus.`);
         if (!ok) return;
+
+        // Dokumennya boleh sudah berganti selama dialog terbuka. Yang dibatalkan
+        // di sini penghapusannya, bukan cuma tampilannya: menghapus berkas atas
+        // dasar konfirmasi yang menyebut dokumen lain tidak bisa dibatalkan, dan
+        // meminta satu klik konfirmasi lagi jauh lebih murah daripada itu.
+        if (!_dokumenMasih(pemilik)) {
+            showNotification(
+                `Penghapusan dibatalkan: dokumen yang terbuka sudah berganti sejak konfirmasi tadi. ` +
+                `Buka lagi "${pemilik.lang}" pada chapter itu kalau memang mau menghapusnya.`, 'error');
+            return;
+        }
+
         const r = await ipcRenderer.invoke('i18n:delete-translation', {
-            storyTitle: currentlyEditing.novel, chapterName: currentlyEditing.chapter, lang: _activeLang
+            storyTitle: pemilik.novel, chapterName: pemilik.chapter, lang: pemilik.lang,
+            // Versi berkas yang benar-benar dibaca tabel ini. Berkas yang sudah
+            // berubah di luar editor bukan berkas yang disetujui untuk dihapus.
+            baseRevision: revisiDikirim
         });
         showNotification(r.message, r.success ? 'success' : 'error');
-        if (r.success) {
-            _languages = _languages.filter(l => l !== _activeLang);
+        // Tab, pilihan bahasa, dan tabel milik dokumen yang menerima penghapusan
+        // ini, bukan milik dokumen yang kebetulan terbuka saat responsnya tiba.
+        if (r.success && _dokumenMasih(pemilik)) {
+            _languages = _languages.filter(l => l !== pemilik.lang);
             _activeLang = _languages[0] || null;
             renderTabs();
             await renderTable();
@@ -351,6 +593,12 @@
     window.renderTranslationView = renderView;
     window._translationIsDirty = translationIsDirty;
     window.saveTranslationChanges = simpan;
+    window._translationDeleteLanguage = hapusBahasa;
+    // Pemilik dokumen yang sedang dipegang tabel, dibaca saja. Handler tab bahasa
+    // async dan promise-nya tidak dipegang siapa pun, jadi tanpa ini satu-satunya
+    // cara mengetahui pemuatannya sudah selesai adalah menebak lewat timer.
+    window._translationDocOwner = () => (_docOwner ? Object.assign({}, _docOwner) : null);
+    window._exportTranslationDraft = exportTranslationDraft;
     window.resolveTranslationDraft = resolveTranslationDraft;
 
     const openBtn = el('open-translation-editor-btn');

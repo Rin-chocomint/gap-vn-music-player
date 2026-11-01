@@ -1,4 +1,23 @@
         // ------------------- Visualization Flow Logic ------------------- //
+
+        // Perintah ATAU sekadar nama yang berbentuk seperti perintah?
+        //
+        // Pembentuk edge dulu memutuskannya dari awalan teks (`startsWith('##')`),
+        // dan itu membuang tujuan sebelum resolver sempat melihatnya: label yang
+        // memang dinamai `##CUSTOM##` kehilangan panahnya sama sekali, dan nama
+        // hilang berbentuk serupa kehilangan diagnosisnya. Yang menentukan adalah
+        // daftar resmi milik layanan, sama dengan yang dipakai handleJump().
+        //
+        // Tanpa layanan, jawabannya kembali ke perilaku lama. Itu bukan kelalaian:
+        // di mode itu PASS 3 memang tidak memeriksa tujuan apa pun, jadi mengalirkan
+        // lebih banyak target ke sana cuma menambah node "tak diperiksa".
+        function _perintahResmi(target) {
+            if (typeof target !== 'string' || !target) return false;
+            var nav = VN.storyNavigation();
+            if (nav && Array.isArray(nav.SPECIAL_TARGETS)) return nav.SPECIAL_TARGETS.indexOf(target) >= 0;
+            return target.startsWith('##');
+        }
+
         let cyInstance = null;
         let vizMode = 'detail'; // 'detail' atau 'summary'
         let vizInitTimer = null;
@@ -114,8 +133,12 @@
         function extractGraphData() {
             const nodes = [];
             const edges = [];
-            const labelMap = new Map(); // name -> { id, element }
-            const subLabelMap = new Map();
+            // Daftar berurutan, BUKAN Map bernama unik. Map menyusutkan dua label
+            // bernama sama menjadi satu dan yang tersisa justru yang terakhir,
+            // sementara runtime memakai yang pertama. Daftar ini murni untuk
+            // memetakan simbol ke node visual; keberadaan dan keambiguan simbol
+            // ditentukan dari dokumen, bukan dari sini.
+            const labelNodes = [];   // { name (lengkap), id }
             const phaseList = []; // Untuk tracking urutan fase
             let nodeCounter = 0;
 
@@ -221,7 +244,7 @@
                     if (!labelName) return;
 
                     const labelId = genId('label');
-                    labelMap.set(labelName, { id: labelId, element: labelContainer, phaseId: phaseId });
+                    labelNodes.push({ name: labelName, id: labelId });
 
                     // Logikanya: Parent label selalu 'phaseId' (Label itu anaknya Phase)
                     // TAPI kalo Mode Detail, Label bakal jadi parent buat konten di dalemnya
@@ -269,13 +292,14 @@
                                 if (subName) {
                                     const subId = genId('sublabel');
 
-                                    // Daftarkan dengan nama pendek
-                                    subLabelMap.set(subName, { id: subId, element: child, parentLabel: labelName });
-
-                                    // Daftarkan juga dengan nama lengkap (parentLabel.subName)
-                                    // Karena jump target dari choice biasanya menggunakan format lengkap
+                                    // HANYA nama lengkap. Alias pendek "Anak" untuk
+                                    // "Induk.Anak" dulu ikut didaftarkan, dan itu
+                                    // menciptakan tujuan yang tidak ada di runtime:
+                                    // handleJump() cuma mengenal nama yang tertulis
+                                    // pada entri label. Aliasnya bahkan bisa
+                                    // mengalahkan phase atau label asli bernama sama.
                                     const fullSubName = `${labelName}.${subName}`;
-                                    subLabelMap.set(fullSubName, { id: subId, element: child, parentLabel: labelName });
+                                    labelNodes.push({ name: fullSubName, id: subId });
 
                                     nodes.push({
                                         data: {
@@ -311,7 +335,7 @@
 
                     // Jump/Exit logic
                     const jumpTarget = labelContainer.querySelector('.label-jump-target')?.value?.trim();
-                    if (jumpTarget && !jumpTarget.startsWith('##')) {
+                    if (jumpTarget && !_perintahResmi(jumpTarget)) {
                         edges.push({ data: { source: lastNodeInLabel, target: `pending:${jumpTarget}`, type: 'jump' } });
                     } else if (jumpTarget === '##EXIT_LABEL##') {
                         const exitId = genId('exit');
@@ -366,50 +390,90 @@
             }
 
             // === PASS 3: Resolve Jumps ===
-            const allLabels = new Map([...labelMap, ...subLabelMap]);
+            //
+            // Aturannya diambil dari story-navigation.js, sumber yang sama dengan
+            // runtime dan lint.
+            //
+            // Yang penting bukan cuma "memanggil layanan", melainkan MEMBERI layanan
+            // bahan yang sama dengan runtime. Versi sebelumnya menyerahkan peta
+            // buatan graph, dan peta itu sudah mengubah makna sebelum resolver
+            // dipanggil: sub-label punya alias pendek yang tidak dikenal runtime, dan
+            // dua label bernama sama sudah menyusut jadi satu.
+            //
+            // Jadi dua hal dipisahkan tegas. Keberadaan dan keambiguan simbol dijawab
+            // dari DOKUMEN editor yang sedang berlaku. Pemetaan simbol ke node visual
+            // dijawab dari daftar node, dan kalau pemetaan itu tidak pasti, yang
+            // digambar adalah ketidakpastiannya.
+            const nav = VN.storyNavigation();
+            let dokumen = null;
+            if (nav && typeof collectScriptDataFromEditor === 'function') {
+                try { dokumen = collectScriptDataFromEditor(); }
+                catch (e) { console.warn('[Visualisasi] Gagal membaca dokumen editor:', e.message); }
+            }
+            const symbols = (nav && Array.isArray(dokumen)) ? nav.collectSymbols(dokumen) : null;
 
-            // Mapping fase by name untuk resolve jump ke fase
-            const phaseMap = new Map();
-            phaseList.forEach(p => phaseMap.set(p.name, p));
+            const tandaiTujuan = (edge, label, sublabel, type) => {
+                const id = genId(type);
+                nodes.push({ data: { id, label, sublabel, type } });
+                edge.data.target = id;
+            };
+
+            // Node visual untuk sebuah simbol dokumen. Null berarti model visualnya
+            // tidak dapat menunjuk satu tempat dengan pasti, dan itu bukan alasan
+            // menebak: nol kandidat maupun lebih dari satu sama-sama tidak pasti.
+            const nodeSimbol = (kind, name) => {
+                const kandidat = kind === 'phase'
+                    ? phaseList.filter(p => p.name === name)
+                    : labelNodes.filter(n => n.name === name);
+                return kandidat.length === 1 ? kandidat[0] : null;
+            };
 
             edges.forEach(edge => {
-                if (edge.data.target && edge.data.target.startsWith('pending:')) {
-                    const targetName = edge.data.target.replace('pending:', '');
+                if (!edge.data.target || !String(edge.data.target).startsWith('pending:')) return;
+                const targetName = edge.data.target.replace('pending:', '');
 
-                    // Cek apakah ini jump ke fase lain (pattern: "fase:NamaFase")
-                    if (targetName.startsWith('fase:')) {
-                        const phaseName = targetName.replace('fase:', '');
-                        const targetPhase = phaseMap.get(phaseName);
-
-                        if (targetPhase) {
-                            // Fase ditemukan, arahkan ke fase tersebut atau node pertama di fase itu
-                            edge.data.target = targetPhase.firstNode || targetPhase.id;
-                            edge.data.type = 'phase_jump'; // Tipe khusus untuk jump antar fase
-                        } else {
-                            // Fase tidak ditemukan di chapter ini, buat node khusus "menuju fase"
-                            const jumpToPhaseId = genId('jump_phase');
-                            nodes.push({
-                                data: {
-                                    id: jumpToPhaseId,
-                                    label: '🎯 JUMP KE FASE',
-                                    sublabel: phaseName,
-                                    type: 'jump_phase'
-                                }
-                            });
-                            edge.data.target = jumpToPhaseId;
-                        }
-                    } else {
-                        // Jump ke label/sub-label
-                        const targetInfo = allLabels.get(targetName);
-                        if (targetInfo) {
-                            edge.data.target = targetInfo.id;
-                        } else {
-                            const missingId = genId('missing');
-                            nodes.push({ data: { id: missingId, label: '⚠️ 404', sublabel: targetName, type: 'missing' } });
-                            edge.data.target = missingId;
-                        }
-                    }
+                const hasil = symbols ? nav.resolveTarget(targetName, symbols) : null;
+                if (!hasil) {
+                    // Layanan atau dokumennya tak tersedia. Jangan menebak: gambar
+                    // sebagai tujuan yang tidak dapat dipastikan, bukan panah ke
+                    // node mana pun.
+                    tandaiTujuan(edge, '❔ TAK DIPERIKSA', targetName, 'unresolved');
+                    return;
                 }
+
+                if (hasil.status === 'found') {
+                    const simbol = nodeSimbol(hasil.kind, hasil.name);
+                    if (!simbol) {
+                        tandaiTujuan(edge, '❔ TIDAK PASTI', targetName, 'unresolved');
+                        return;
+                    }
+                    if (hasil.kind === 'phase') {
+                        edge.data.target = simbol.firstNode || simbol.id;
+                        edge.data.type = 'phase_jump';
+                    } else {
+                        edge.data.target = simbol.id;
+                    }
+                    return;
+                }
+
+                if (hasil.status === 'ambiguous') {
+                    // Panah yang salah lebih buruk daripada panah yang mengaku
+                    // tidak tahu. Kreator harus melihat bahwa tujuannya bercabang,
+                    // bukan diyakinkan bahwa ia menuju salah satunya.
+                    tandaiTujuan(edge, '⚠️ AMBIGU', targetName, 'ambiguous');
+                    return;
+                }
+
+                if (hasil.status === 'missing') {
+                    // Prefix tidak boleh membuat tujuan yang tidak ada terlihat
+                    // tersedia. handleJump() hanya mencari di chapter yang sedang
+                    // dimainkan dan menaikkan indeks satu kalau gagal; tidak ada
+                    // kontrak "kalau berprefix fase, berarti ada di chapter lain".
+                    tandaiTujuan(edge, '⚠️ 404', targetName, 'missing');
+                    return;
+                }
+
+                tandaiTujuan(edge, '❔ TIDAK PASTI', targetName, 'unresolved');
             });
 
             // === PASS 4: End Nodes (Multiple Ending Support) ===
@@ -570,13 +634,13 @@
         }
 
         function processChoiceOptions(choiceEntry, choiceId, phaseId, nodes, edges, genId, truncate, isDetailMode) {
-            // Baris opsi yang teksnya KOSONG dilewati — aturan yang sama persis
+            // Baris opsi yang teksnya KOSONG dilewati, aturan yang sama persis
             // dengan `_extractChoices` (`if (!text) return;`), dan harus sama.
             //
             // Graf ini membaca DOM, bukan berkas, supaya suntingan yang belum
             // disimpan ikut terlihat. Tapi baris kosong bukan suntingan: sejak
             // kartu choice lahir dengan dua baris benih, membacanya apa adanya
-            // akan menggambar dua cabang untuk SETIAP choice yang belum diisi —
+            // akan menggambar dua cabang untuk SETIAP choice yang belum diisi,
             // cabang yang tak akan pernah ada di berkas. Graf yang tak sepakat
             // dengan berkasnya lebih buruk daripada graf yang kurang lengkap.
             const optionEditors = choiceEntry.querySelectorAll('.choice-option-editor');
@@ -595,7 +659,12 @@
 
                 const optText = txtInput ? txtInput.value.trim()
                     : (isRaw ? String(opt.text || '').trim() : `Opsi ${oIdx + 1}`);
-                const jumpTarget = jumpSelect ? jumpSelect.value : (isRaw ? String(opt.jump || opt.target || '') : '');
+                // Hanya `jump`. Seluruh jalur runtime (ipc-handlers, preview-manager)
+                // membaca `choice.jump` dan tidak pernah membaca `opt.target`, jadi
+                // opsi yang cuma punya `target` melanjutkan LINEAR saat dimainkan.
+                // Menggambarnya bercabang membuat editor menjanjikan percabangan
+                // yang tidak pernah terjadi.
+                const jumpTarget = jumpSelect ? jumpSelect.value : (isRaw ? String(opt.jump || '') : '');
 
                 const optId = genId('option');
 
@@ -611,7 +680,7 @@
 
                 edges.push({ data: { source: choiceId, target: optId, type: 'flow' } });
 
-                if (jumpTarget && !jumpTarget.startsWith('##')) {
+                if (jumpTarget && !_perintahResmi(jumpTarget)) {
                     edges.push({ data: { source: optId, target: `pending:${jumpTarget}`, type: 'jump' } });
                 } else if (jumpTarget === '##SKIP_ALL_LABEL##') {
                     const skipId = genId('skip');

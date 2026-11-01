@@ -1,10 +1,9 @@
 // === editorToolbar.js ===
 
         // Kumpulkan seluruh isi editor (#script-editor-area) menjadi array data skrip.
-        // SATU sumber kebenaran yang dipakai bersama oleh:
-        //   - saveScriptChanges()  : isi yang ditulis ke disk
-        //   - getScriptSnapshot()  : snapshot Undo/Redo (scriptEditor.js)
-        //   - scriptIsDirty()      : deteksi "perubahan belum disimpan"
+        // SATU-SATUNYA serializer kanvas. scriptEditor.js memakainya untuk membawa isi
+        // kanvas ke dokumen naskah (scriptDocumentStore.js), dan Simpan, Undo/Redo,
+        // penanda kotor, serta cadangan draft membaca potret dokumen itu.
         //
         // Sebelumnya logika ini hanya hidup INLINE di jalur simpan, sementara
         // window.collectScriptDataFromEditor TIDAK PERNAH didefinisikan di codebase.
@@ -245,10 +244,19 @@
         }
         window.collectScriptDataFromEditor = collectScriptDataFromEditor;
 
+        const PESAN_NASKAH_BELUM_TERMUAT = 'Script chapter ini belum termuat di editor, jadi penyimpanan ' +
+            'dibatalkan agar naskahmu tidak tertimpa kosong. Buka ulang chapter-nya lalu simpan.';
+
         async function saveScriptChanges() {
             if (!currentlyEditing.novel || !currentlyEditing.chapter) {
                 showNotification('Tidak ada chapter yang dipilih untuk disimpan.', 'error');
                 return;
+            }
+            const transaksiBerjalan = VN.Documents && typeof VN.Documents.transactionHold === 'function'
+                ? VN.Documents.transactionHold() : null;
+            if (transaksiBerjalan) {
+                showNotification(transaksiBerjalan, 'error');
+                return false;
             }
 
             // PENTING (cegah kehilangan data): isi simpanan dikumpulkan dari DOM
@@ -259,14 +267,33 @@
             // membedakan "chapter memang kosong" (boleh disimpan) dari "editor belum
             // memuatnya" (tolak).
             if (window._scriptLoadedChapter !== currentlyEditing.chapter) {
-                showNotification(
-                    'Script chapter ini belum termuat di editor, jadi penyimpanan dibatalkan agar naskahmu tidak tertimpa kosong. Buka ulang chapter-nya lalu simpan.',
-                    'error'
-                );
+                showNotification(PESAN_NASKAH_BELUM_TERMUAT, 'error');
                 return;
             }
 
-            const newScriptData = collectScriptDataFromEditor();
+            // Ditandai SEBELUM payload dikumpulkan: cadangan draft yang terkirim sampai
+            // titik ini isinya paling baru sama dengan payload, jadi boleh diselesaikan
+            // begitu save sukses. Yang terkirim sesudahnya bisa memuat ketikan selama
+            // save dan harus tetap hidup (scriptDraftRecovery.js).
+            const draftMark = typeof window._scriptDraftBeforeSave === 'function'
+                ? window._scriptDraftBeforeSave()
+                : null;
+            // Potret dokumen naskah, diambil SEBELUM await: generasi, revision, dan isi
+            // yang dikirim. Ketikan yang belum masuk dokumen ikut lebih dulu, jadi
+            // payload tidak tertinggal satu ketikan walau jeda history belum lewat.
+            // Sesudah IPC selesai, isi editor dan chapter yang terbuka sudah boleh
+            // berbeda dari potret ini.
+            const potret = typeof window._captureScriptDocument === 'function'
+                ? window._captureScriptDocument()
+                : null;
+            if (!potret) {
+                showNotification(PESAN_NASKAH_BELUM_TERMUAT, 'error');
+                return;
+            }
+            const newScriptData = potret.content;
+            // Revisi DISK (sha256 script.json yang dibaca editor), untuk gerbang tulis.
+            // Bukan potret.revision: itu penghitung isi editor, tidak dikenal main.
+            const revisiDasar = window._scriptDiskRevision;
 
             saveScriptBtn.textContent = 'Menyimpan...';
             saveScriptBtn.disabled = true;
@@ -278,12 +305,43 @@
                 const result = await VN.Utils.invokeChecked(ipcRenderer, 'save-script-content', {
                     storyTitle: currentlyEditing.novel,
                     chapterName: currentlyEditing.chapter,
-                    scriptContent: newScriptData
+                    scriptContent: newScriptData,
+                    // Versi berkas yang dibaca editor saat chapter ini dimuat. Backend
+                    // menolak menulis kalau isi di disk sudah bukan versi itu lagi,
+                    // sehingga suntingan dari luar editor (jendela kedua, editor teks,
+                    // pindah branch, atau perbaikan manual atas naskah rusak) tidak
+                    // tertimpa oleh payload yang lahir sebelum perubahan itu.
+                    baseRevision: revisiDasar
                 });
                 showNotification(result.message, 'success');
 
                 // Tandai script "bersih" agar konfirmasi saat Back akurat.
-                if (typeof window._markScriptSaved === 'function') window._markScriptSaved();
+                //
+                // Yang bersih adalah POTRET yang tadi dikirim, bukan isi editor saat
+                // IPC selesai. Ketikan yang masuk selama save berlangsung tidak boleh
+                // ikut tercap bersih padahal disk masih berisi versi sebelumnya.
+                // Rusaknya diam: tidak ada error, cuma konfirmasi "belum disimpan" yang
+                // berhenti muncul untuk perubahan yang memang belum tersimpan.
+                //
+                // Generasinya ikut diperiksa dokumen. Kalau kreator pindah chapter atau
+                // memuat ulang chapter yang sama selagi save menggantung, dokumen di
+                // editor bukan lagi milik potret ini. Yang benar dalam kasus itu adalah
+                // tidak melakukan apa-apa: dokumen barunya sudah punya baseline
+                // sendiri dari pemuatannya.
+                if (typeof window._markScriptDocumentSaved === 'function' &&
+                    window._markScriptDocumentSaved(potret)) {
+                    // Versi berkas sesudah penulisan, supaya menyimpan dua kali berturut-turut
+                    // tidak menuntut muat ulang di antaranya. Ikut dipagari guard yang sama:
+                    // kalau dokumennya sudah berganti, revisi ini milik chapter yang lain.
+                    if (result && result.revision) window._scriptDiskRevision = result.revision;
+                    // Save gagal tidak pernah sampai ke sini, jadi draft-nya tetap hidup.
+                    if (draftMark && typeof window._scriptDraftAfterSave === 'function') {
+                        window._scriptDraftAfterSave(draftMark, {
+                            baseRevision: revisiDasar,
+                            savedRevision: result && result.revision
+                        });
+                    }
+                }
 
                 // Sprint 4: Jalankan lint ringan setelah save berhasil
                 _lintScriptData(newScriptData);
@@ -306,72 +364,104 @@
         // Validasi non-blocking — hanya informatif
         // ==========================================
 
+        // Aturan pencarian simbol dan penyelesaian target milik engine, dan lint
+        // harus memakai aturan yang sama persis dengan yang dijalankan runtime.
+        // Dimuat lazy dan di-cache, pola yang sama dengan entryEditorCard memuat
+        // story-carry.js.
+
         async function _lintScriptData(scriptData) {
             const lintResults = [];
 
-            // Kumpulkan semua label dan phase names
-            const allLabels = new Set();
-            const allPhases = new Set();
-            const labelEntryCount = {};  // label → jumlah entry setelahnya
-            const allJumpTargets = [];
-            const allChoiceJumps = [];
+            // Konteks label/phase per entri. Ini BUKAN resolusi target, melainkan
+            // "entri ini berada di dalam blok apa", dan itu tetap urusan lint karena
+            // dipakai untuk orphan label sekaligus untuk menyebut lokasi di pesannya.
+            const labelEntryCount = {};  // label → jumlah entry di dalamnya
+            const labelNames = new Set();
+            const containerByIndex = [];
 
-            let currentContainer = null; // Track label/phase context
+            let currentContainer = null;
 
             scriptData.forEach((entry, idx) => {
-                if (entry.type === 'phase') {
-                    allPhases.add(entry.name);
+                containerByIndex[idx] = currentContainer;
+                if (!entry || typeof entry !== 'object') return;
+                if (entry.type === 'phase' || entry.type === 'label') {
+                    if (entry.type === 'label') labelNames.add(entry.name);
                     currentContainer = entry.name;
+                    containerByIndex[idx] = entry.name;
                     labelEntryCount[entry.name] = 0;
-                } else if (entry.type === 'label') {
-                    allLabels.add(entry.name);
-                    currentContainer = entry.name;
-                    labelEntryCount[entry.name] = 0;
-                } else if (entry.type === 'jump') {
-                    allJumpTargets.push({ target: entry.target, context: currentContainer, index: idx });
-                    if (currentContainer && labelEntryCount[currentContainer] !== undefined) {
-                        // jump sendiri tidak dihitung sebagai entry konten
-                    }
-                } else {
-                    // Entry konten (dialogue, choice, scene, set_var, custom)
+                } else if (entry.type !== 'jump') {
+                    // jump sendiri tidak dihitung sebagai entri konten
                     if (currentContainer && labelEntryCount[currentContainer] !== undefined) {
                         labelEntryCount[currentContainer]++;
-                    }
-                    // Kumpulkan choice jump targets
-                    if (entry.type === 'choice' && entry.choices) {
-                        entry.choices.forEach(opt => {
-                            if (opt.jump && opt.jump.trim() && !opt.jump.startsWith('##')) {
-                                allChoiceJumps.push({ target: opt.jump, text: opt.text, context: currentContainer });
-                            }
-                        });
                     }
                 }
             });
 
             // 1. Orphan labels — label tanpa entry di dalamnya
             Object.entries(labelEntryCount).forEach(([name, count]) => {
-                if (count === 0 && allLabels.has(name)) {
+                if (count === 0 && labelNames.has(name)) {
                     lintResults.push({ type: 'warning', text: `Label "${name}" tidak memiliki entri di dalamnya (orphan label).` });
                 }
             });
 
-            // 2. Jump target tidak valid
-            const allTargetNames = new Set([...allLabels, ...allPhases]);
-            allJumpTargets.forEach(jt => {
-                if (!jt.target || jt.target.startsWith('##')) return; // Special commands OK
-                // Dropdown fase menggunakan prefix "fase:" pada value-nya — strip sebelum validasi
-                const resolvedTarget = jt.target.startsWith('fase:') ? jt.target.slice(5) : jt.target;
-                if (!allTargetNames.has(resolvedTarget)) {
-                    lintResults.push({ type: 'error', text: `Jump target "${jt.target}" tidak ditemukan (dari ${jt.context || 'unknown'}).` });
-                }
-            });
+            // 2 dan 3. Tujuan navigasi.
+            //
+            // Seluruh keputusannya diserahkan ke story-navigation.js, satu-satunya
+            // tempat aturannya ditulis. Dulu lint punya salinan aturannya sendiri,
+            // dan salinan selalu ketinggalan: yang paling mahal adalah error palsu,
+            // karena kreator yang tiap kali menyimpan melihat error yang ternyata
+            // bohong akan berhenti membaca panel ini, dan error sungguhan ikut
+            // tenggelam bersamanya.
+            //
+            // Target dinamis (targetVar/targetConcat) TIDAK dilaporkan hilang: tujuannya
+            // memang baru ada saat dijalankan. Fallback statis di baliknya tetap
+            // diperiksa, karena core memakainya begitu variabelnya kosong.
+            const nav = VN.storyNavigation();
+            if (nav) {
+                const analisis = nav.collectReferences(scriptData);
+                const lokasi = (idx) => containerByIndex[idx] || 'unknown';
 
-            // 3. Choice jump targets tidak valid
-            allChoiceJumps.forEach(cj => {
-                if (!allTargetNames.has(cj.target)) {
-                    lintResults.push({ type: 'error', text: `Pilihan "${cj.text}" menuju target "${cj.target}" yang tidak ditemukan (dari ${cj.context || 'unknown'}).` });
-                }
-            });
+                analisis.symbols.duplicates.forEach(dup => {
+                    lintResults.push({
+                        type: 'error',
+                        text: `${dup.kind === 'label' ? 'Label' : 'Fase'} "${dup.name}" dideklarasikan ` +
+                            `${dup.indexes.length} kali (entri #${dup.indexes.join(', #')}). ` +
+                            `Tujuan yang menyebut nama itu tidak dapat dipastikan yang mana.`
+                    });
+                });
+
+                // Apa yang salah dan seberapa parah ditentukan layanan lewat
+                // classifyReference(); yang dikerjakan di sini cuma kalimatnya,
+                // karena hanya lint yang tahu nama blok dan teks opsinya. Menilai
+                // sendiri di sini berarti aturannya punya dua salinan lagi, dan
+                // koreksi di layanan akan berhenti sebelum sampai ke kreator.
+                analisis.references.forEach(ref => {
+                    const vonis = nav.classifyReference(ref);
+                    if (!vonis) return;
+
+                    const entri = scriptData[ref.entryIndex] || {};
+                    const opsi = ref.optionIndex !== null && Array.isArray(entri.choices)
+                        ? entri.choices[ref.optionIndex] : null;
+                    let text;
+
+                    if (vonis.code === 'TUJUAN_HILANG') {
+                        text = opsi
+                            ? `Pilihan "${opsi.text}" menuju target "${ref.resolution.target}" yang tidak ditemukan (dari ${lokasi(ref.entryIndex)}).`
+                            : `Jump target "${ref.resolution.target}" tidak ditemukan (dari ${lokasi(ref.entryIndex)}).`;
+                    } else if (vonis.code === 'TUJUAN_AMBIGU') {
+                        text = `Target "${ref.resolution.target}" pada entri #${ref.entryIndex} menunjuk ` +
+                            `lebih dari satu tujuan (entri #${ref.resolution.matches.map(m => m.index).join(', #')}).`;
+                    } else if (vonis.code === 'PERINTAH_KHUSUS_TIDAK_DIKENAL') {
+                        text = `"${ref.resolution.special}" pada entri #${ref.entryIndex} bukan perintah yang ` +
+                            `dikenal dan bukan nama label atau fase mana pun. Saat dimainkan, cerita ` +
+                            `melanjutkan ke baris berikutnya tanpa pesan apa pun.`;
+                    } else {
+                        text = `Entri #${ref.entryIndex} (${ref.field}) mempunyai tujuan yang bentuknya bukan teks.`;
+                    }
+
+                    lintResults.push({ type: vonis.severity === 'error' ? 'error' : 'warning', text });
+                });
+            }
 
             // 4. Duplikat menu button di hub (jika hubConfig tersedia)
             if (window.hubConfig && window.hubConfig.menu && window.hubConfig.menu.items) {
@@ -484,6 +574,22 @@
                 if (controlsBar) controlsBar.appendChild(panel);
             }
         }
+
+        // Masalah yang dilaporkan BACKEND saat script.json dibaca, bukan hasil lint
+        // di berkas ini. Perlu tempat sendiri karena sebagian di antaranya tidak
+        // punya kartu di editor sama sekali: syarat yang tidak terbaca dibuang oleh
+        // normalisasi sebelum kartunya dibuat, jadi kreator tidak akan pernah melihat
+        // syarat itu ada, dan tidak akan tahu ia hilang sampai naskahnya disimpan
+        // ulang dan alurnya berubah.
+        window.showBackendScriptIssues = function (issues) {
+            if (!Array.isArray(issues) || issues.length === 0) return;
+            _showLintResults(issues.map(function (masalah) {
+                return {
+                    type: masalah.severity === 'error' ? 'error' : 'warning',
+                    text: masalah.message
+                };
+            }));
+        };
 
         // Hapus lint panel — dipanggil saat ganti novel atau ganti chapter
         window.clearLintPanel = function() {

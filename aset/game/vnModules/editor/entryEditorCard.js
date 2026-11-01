@@ -983,8 +983,22 @@
             _nomorEntriRingkas = 0;
         }
 
-        window._hydrateCompactEntryCard = _hidrasiKartuRingkas;
-        window._collapseAllCompactEntries = _ringkasSemuaKartuPenuh;
+        // Semua pintu masuk ringkas <-> penuh lewat sini. Bentuk ekstraksi kartu penuh
+        // bisa beda dari payload mentah kartu ringkas, dan dokumen naskah
+        // (scriptEditor.js, _reshapeScriptCards) memisahkan beda itu dari perubahan isi
+        // sungguhan dengan sinkron sebelum dan sesudah kartunya berganti. Pergantian di
+        // dalamnya (pemangkasan LRU, ringkas semua) ikut tercakup pintu luarnya.
+        function _reshapeCards(reshape) {
+            return typeof window._reshapeScriptCards === 'function'
+                ? window._reshapeScriptCards(reshape) : reshape();
+        }
+
+        window._hydrateCompactEntryCard = function (card) {
+            return _reshapeCards(function () { return _hidrasiKartuRingkas(card); });
+        };
+        window._collapseAllCompactEntries = function () {
+            return _reshapeCards(_ringkasSemuaKartuPenuh);
+        };
         window._resetCompactEntryCache = _resetKartuRingkas;
         window._compactEntrySearchText = _teksCariEntri;
         window._compactEntryLimit = _BATAS_KARTU_PENUH;
@@ -995,12 +1009,12 @@
         document.addEventListener('click', function (e) {
             const buka = e.target && e.target.closest && e.target.closest('.compact-entry-open');
             if (buka) {
-                _hidrasiKartuRingkas(buka.closest('.compact-entry-card'));
+                _reshapeCards(function () { _hidrasiKartuRingkas(buka.closest('.compact-entry-card')); });
                 return;
             }
             const tutup = e.target && e.target.closest && e.target.closest('.compact-entry-collapse');
             if (tutup) {
-                _ringkasKartuPenuh(tutup.closest('.dialogue-entry-card'));
+                _reshapeCards(function () { _ringkasKartuPenuh(tutup.closest('.dialogue-entry-card')); });
                 return;
             }
             const penuh = e.target && e.target.closest && e.target.closest('.dialogue-entry-card[data-large-hydrated="true"]');
