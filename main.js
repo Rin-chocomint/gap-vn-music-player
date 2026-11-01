@@ -6376,8 +6376,7 @@ function setupGameWindow(data) {
                             potentialCover = path.join(playlistPath, `${baseName}${ext}`);
                         }
                         if (fs.existsSync(potentialCover)) {
-                            // Gunakan nama file asli (baseName) untuk path cover agar konsisten dengan nama file gambar
-                            coverPath = path.join('aset', 'music', selectedPlaylist, `${baseName}${ext}`);
+                            coverPath = path.join('aset', 'music', selectedPlaylist, path.basename(potentialCover));
                             break;
                         }
                     }

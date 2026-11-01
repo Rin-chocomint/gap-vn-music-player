@@ -484,7 +484,43 @@ function getSongImageSrc() {
     return null;
 }
 
+let lastSentShuffleState;
+
+function getOnlineShuffleButton() {
+    // YouTube Music menaruh tombol aktual di dalam yt-icon-button.shuffle.
+    return document.querySelector('ytmusic-player-bar yt-icon-button.shuffle button, ytmusic-player-bar .shuffle-button button');
+}
+
+// Path SVG ini berbeda untuk shuffle aktif dan nonaktif di YouTube Music.
+// Bila ikon berubah, status harus tidak diketahui sampai path baru diperiksa.
+const ONLINE_SHUFFLE_PATHS = Object.freeze({
+    'M16.293 13.293a1 1 0 011.414 0L22.414 18l-4.707 4.707a1 1 0 01-1.414-1.413L18.586 19H17.21a7.001 7.001 0 01-5.824-3.117l-.186-.278 1.202-1.803.648.972A5.001 5.001 0 0017.21 17h1.375l-2.293-2.293a1 1 0 010-1.414Zm0-12a1 1 0 011.414 0L22.414 6l-4.707 4.707a1 1 0 01-1.414-1.414L18.586 7H17.21a5 5 0 00-4.16 2.227l-4.438 6.656A7 7 0 012.79 19H2a1 1 0 010-2h.79a5 5 0 004.16-2.226l4.437-6.656A7 7 0 0117.21 5h1.375l-2.293-2.292a1 1 0 010-1.415ZM3 10.001a2 2 0 110 4 2 2 0 010-4Zm-.21-5a7 7 0 015.823 3.117l.185.277-1.202 1.803-.647-.971A5 5 0 002.79 7H2a1 1 0 010-2h.79Z': true,
+    'M16.293 1.293a1 1 0 00-.001 1.415L18.585 5H17.21a7 7 0 00-5.823 3.118L6.95 14.774A5 5 0 012.79 17H2a1 1 0 000 2h.79a7 7 0 005.822-3.117l4.438-6.656A5 5 0 0117.21 7h1.376l-2.293 2.293a1 1 0 001.414 1.414L22.414 6l-4.707-4.707a1 1 0 00-1.414 0ZM2.789 5H2a1 1 0 000 2h.79a5 5 0 014.159 2.227l.647.97 1.202-1.802-.185-.277A7 7 0 002.789 5Zm13.504 8.293a1 1 0 00-.001 1.414L18.585 17H17.21a5 5 0 01-4.16-2.226l-.648-.972-1.202 1.803.186.278A7 7 0 0017.21 19h1.376l-2.293 2.294-.068.076a1 1 0 001.406 1.406l.076-.07L22.414 18l-4.707-4.707a1 1 0 00-1.414 0Z': false
+});
+
+function sendOnlineShuffleState(force = false) {
+    const button = getOnlineShuffleButton();
+    const host = button && button.closest('yt-icon-button');
+    const values = [button, host]
+        .filter(Boolean)
+        .map(element => element.getAttribute('aria-pressed'))
+        .filter(value => value === 'true' || value === 'false');
+    const paths = button ? button.querySelectorAll('svg path') : [];
+    if (paths.length === 1) {
+        const path = paths[0].getAttribute('d');
+        if (Object.prototype.hasOwnProperty.call(ONLINE_SHUFFLE_PATHS, path)) {
+            values.push(String(ONLINE_SHUFFLE_PATHS[path]));
+        }
+    }
+    const enabled = values.length && values.every(value => value === values[0]) ? values[0] === 'true' : null;
+    if (force || enabled !== lastSentShuffleState) {
+        lastSentShuffleState = enabled;
+        sendToApp('online-shuffle-state', { enabled });
+    }
+}
+
 async function sendPlaybackState() {
+    sendOnlineShuffleState();
     const playerBar = document.querySelector('ytmusic-player-bar');
     if (!playerBar) {
         // Kirim status kosong jika player bar belum siap
@@ -2159,8 +2195,13 @@ try {
             if (btn) btn.click();
         },
         shuffle: () => {
-            const btn = document.querySelector('ytmusic-player-bar .shuffle-button button');
-            if (btn) btn.click();
+            const btn = getOnlineShuffleButton();
+            if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') {
+                sendOnlineShuffleState(true);
+                return;
+            }
+            btn.click();
+            setTimeout(() => sendOnlineShuffleState(true), 300);
         },
         seek: (timeInSeconds) => {
             const media = document.querySelector('audio#movie_player,video#movie_player,audio,video');
@@ -2171,6 +2212,7 @@ try {
 
         requestMetadata: () => { // Untuk meminta update manual dari host
             sendPageInfo();
+            sendOnlineShuffleState(true);
             sendPlaybackState();
         },
 

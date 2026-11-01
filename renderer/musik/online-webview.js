@@ -39,7 +39,11 @@ function hideLoader() { loader.classList.add('hidden'); }
 
 
 //------------------- ( indikator loading webview ) -------------------------//
-webview.addEventListener('did-start-loading', () => showLoader());
+webview.addEventListener('did-start-loading', () => {
+    onlineShuffleEnabled = null;
+    updateShuffleIndicator();
+    showLoader();
+});
 webview.addEventListener('did-stop-loading', () => hideLoader());
 webview.addEventListener('did-fail-load', () => {
     hideLoader();
@@ -233,6 +237,7 @@ webview.addEventListener('dom-ready', async () => {
 
     webviewActive = true;
     controlMode = 'webview';
+    updateShuffleIndicator();
 
     // --- Ambil setting yang paling valid (prioritas: main process / remembered settings) ---
     let loadedSettings = null;
@@ -312,6 +317,7 @@ webview.addEventListener('console-message', (e) => {
 });
 
 webview.addEventListener('did-finish-load', () => {
+    clearLocalPause('ytmusic');
     console.log('Webview did-finish-load, menerapkan ulang mode scrollbar.');
     sendScrollbarModeToWebview(webviewResizeMode);
 
@@ -339,8 +345,23 @@ webview.addEventListener('did-navigate', () => {
 // 'spotify'). Spotify cuma mengirim track-changed, playback-update, dan
 // play-state; kanal lain di bawah tetap khusus YT Music.
 async function handleOnlineWebviewMessage(e, source) {
+    if (source === 'spotify' && (e.channel === 'spotify-rendered-playlist' || e.channel === 'spotify-play-entry-result')) {
+        spotifyShuffleBridge.receive(e.channel, e.args[0]);
+        return;
+    }
     if (ONLINE_STATE_CHANNELS.includes(e.channel) && !acceptOnlineState(source, e.channel, e.args[0])) return;
+    if (source === 'spotify' && controlledMusicService === 'spotify' && controlMode === 'webview') {
+        if (e.channel === 'track-changed') spotifyShuffleBridge.trackChanged();
+        if (e.channel === 'playback-update' && e.args[0]) spotifyShuffleBridge.observeProgress(e.args[0].currentTime);
+    }
     // console.log("Pesan dari webview:", e.channel, e.args);
+
+    if (source === 'ytmusic' && e.channel === 'online-shuffle-state') {
+        const state = e.args[0];
+        onlineShuffleEnabled = state && typeof state.enabled === 'boolean' ? state.enabled : null;
+        updateShuffleIndicator();
+        return;
+    }
 
     if (e.channel === 'analyser-data') {
         const { isPlaying, data } = e.args[0];
@@ -755,13 +776,17 @@ async function openExternalWebview(url) {
     }
 
     showWebviewService('ytmusic');
-    if (!webviewIsPlaying) controlledMusicService = 'ytmusic';
+    if (!webviewIsPlaying) {
+        stopSpotifyShuffle();
+        controlledMusicService = 'ytmusic';
+    }
 
     // Cek apakah webview sudah aktif dan memuat URL yang sama
     const isAlreadyLoaded = webviewActive && webview.src && webview.src.startsWith(url);
 
     // Tetap atur mode dan UI utama karena kita akan menampilkan webview
     controlMode = 'webview';
+    updateShuffleIndicator();
     webviewActive = true;
     loadSong(); // Memperbarui UI utama ke mode 'Online'
     updateMusicUI(); // Memastikan tombol play/pause sesuai
@@ -798,6 +823,77 @@ let spotifyWidevineReady = false;
 // yang benar-benar mulai berbunyi, atau ke layanan yang dibuka saat tidak ada
 // yang berbunyi.
 let controlledMusicService = 'ytmusic';
+const awaitingLocalPause = new Set();
+const localPauseTimers = new Map();
+
+function clearLocalPause(source) {
+    const held = awaitingLocalPause.delete(source);
+    if (held && source === controlledMusicService) webviewIsPlaying = false;
+    clearTimeout(localPauseTimers.get(source));
+    localPauseTimers.delete(source);
+}
+
+function prepareLocalMusicControl() {
+    if (controlMode !== 'webview') return;
+    const source = controlledMusicService;
+    awaitingLocalPause.add(source);
+    clearTimeout(localPauseTimers.get(source));
+    localPauseTimers.set(source, setTimeout(() => {
+        if (awaitingLocalPause.has(source)) {
+            const name = source === 'spotify' ? 'Spotify' : 'YouTube Music';
+            showNotification(`Status jeda ${name} belum dapat dipastikan. Periksa pemutar atau muat ulang webview.`, 'notification-warning');
+        }
+        localPauseTimers.delete(source);
+    }, 5000));
+}
+
+const { createSpotifyShuffleBridge } = require(path.join(__dirname, 'renderer', 'musik', 'spotify-shuffle-bridge'));
+const spotifyShuffleBridge = createSpotifyShuffleBridge({
+    send(command, arg) {
+        if (!spotifyWebview) throw new Error('Spotify belum tersedia');
+        spotifyWebview.send('spotify-command', { command, arg });
+    },
+    isCurrent: () => controlMode === 'webview' && controlledMusicService === 'spotify',
+    onState(state) {
+        updateShuffleIndicator();
+        if (state.phase === 'stopped' && state.code) {
+            const messages = {
+                'current-unverified': 'Daftar atau lagu Spotify yang sedang diputar tidak dapat dipastikan.',
+                unavailable: 'Daftar Spotify yang terbaca belum cukup untuk diacak.',
+                timeout: 'Spotify tidak menjawab permintaan daftar.',
+                'outcome-unknown': 'Hasil perintah Spotify belum diketahui. Periksa lagu yang sedang diputar.',
+                'playback-changed': 'Shuffle Spotify berhenti karena lagu atau daftar berubah.',
+                stale: 'Shuffle Spotify berhenti karena daftar berubah.',
+                'invalid-input': 'Perintah shuffle Spotify tidak dapat dijalankan.',
+                'already-current': 'Lagu yang dipilih sudah diputar.',
+                failed: 'Perintah shuffle Spotify tidak dapat dijalankan.'
+            };
+            showNotification(messages[state.code] || 'Shuffle Spotify berhenti karena daftar tidak lagi tersedia.', 'notification-warning');
+        } else if (state.phase === 'ready' && state.code === 'no-previous') {
+            showNotification('Belum ada lagu sebelumnya dalam riwayat acak.', 'notification-warning');
+        }
+    }
+});
+
+function stopSpotifyShuffle() {
+    const state = spotifyShuffleBridge.getState();
+    if (state.phase === 'stopped') return;
+    const uncertain = state.phase === 'dispatching' || state.phase === 'confirming';
+    spotifyShuffleBridge.stop();
+    if (uncertain) showNotification('Perintah Spotify yang sudah dikirim mungkin masih berjalan. Periksa lagu yang diputar.', 'notification-warning');
+}
+
+function toggleSpotifyShuffle() {
+    if (spotifyShuffleBridge.getState().phase !== 'stopped') {
+        stopSpotifyShuffle();
+        return;
+    }
+    spotifyShuffleBridge.enable().then(result => {
+        if (result.ok) {
+            showNotification('Acak Spotify di aplikasi aktif untuk lagu yang terbaca. Tombol berikutnya dan sebelumnya memakai urutan ini; perpindahan otomatis tetap diatur Spotify.', 'notification-warning');
+        }
+    });
+}
 
 // YT Music dan Spotify sama-sama mengirim status walau sedang dijeda. Tanpa
 // saringan ini, layanan yang diam menimpa judul dan progress layanan yang
@@ -805,7 +901,13 @@ let controlledMusicService = 'ytmusic';
 const ONLINE_STATE_CHANNELS = ['track-changed', 'playback-update', 'play-state'];
 
 function acceptOnlineState(source, channel, data) {
-    if (source === controlledMusicService) return true;
+    if (awaitingLocalPause.has(source)) {
+        const paused = channel === 'playback-update' ? data && data.isPlaying === false
+            : channel === 'play-state' ? data && data.playing === false : false;
+        if (paused) clearLocalPause(source);
+        return false;
+    }
+    if (source === controlledMusicService && controlMode === 'webview') return true;
     const playing = channel === 'playback-update' ? !!(data && data.isPlaying)
         : channel === 'play-state' ? !!(data && data.playing)
             : false;
@@ -815,12 +917,18 @@ function acceptOnlineState(source, channel, data) {
 }
 
 function takeOverMusicControl(source) {
-    if (controlledMusicService === source) return;
-    // webviewIsPlaying masih milik layanan lama (status layanan lain disaring),
-    // jadi jeda di sini mengenai layanan lama: satu sumber bunyi saja.
-    if (webviewIsPlaying) sendMusicCommand('playPause').catch(() => { /* webview lama belum siap */ });
+    const sourceChanged = controlledMusicService !== source;
+    if (!sourceChanged && controlMode === 'webview') return;
+    if (sourceChanged && source !== 'spotify') stopSpotifyShuffle();
+    // playPause hanya untuk layanan lama yang sedang memegang kontrol. Saat
+    // sumber sama mengambil alih dari lokal, toggle justru menjeda lagu baru.
+    if (sourceChanged && controlMode === 'webview' && webviewIsPlaying) {
+        sendMusicCommand('playPause').catch(() => { /* webview lama belum siap */ });
+    }
+    if (!audioElement.paused) audioElement.pause();
     controlledMusicService = source;
     controlMode = 'webview';
+    updateShuffleIndicator();
     // Judul yang sama tidak dikirim ulang dengan sendirinya; minta status penuh
     // supaya UI langsung berganti ke layanan baru.
     if (source === 'spotify') sendSpotifyCommand('resendState');
@@ -839,6 +947,18 @@ function sendSpotifyCommand(command, arg) {
 // Music string yang dijalankan persis sama dengan sebelumnya.
 function sendMusicCommand(command, arg) {
     if (controlledMusicService === 'spotify' && spotifyWebview) {
+        if ((command === 'next' || command === 'prev') && spotifyShuffleBridge.getState().phase !== 'stopped') {
+            const state = spotifyShuffleBridge.getState();
+            if (state.phase !== 'ready') {
+                showNotification('Tunggu perintah Spotify sebelumnya selesai.', 'notification-warning');
+                return Promise.resolve({ ok: false, code: 'busy' });
+            }
+            const move = command === 'next' ? spotifyShuffleBridge.next() : spotifyShuffleBridge.previous();
+            return move.then(result => {
+                if (result.code === 'busy') showNotification('Tunggu perintah Spotify sebelumnya selesai.', 'notification-warning');
+                return result;
+            });
+        }
         sendSpotifyCommand(command, arg);
         return Promise.resolve();
     }
@@ -877,8 +997,10 @@ async function openSpotifyWebview(url) {
     showWebviewService('spotify');
     spotifyWebview.focus();
     if (!webviewIsPlaying) {
+        if (controlledMusicService !== 'spotify') stopSpotifyShuffle();
         controlledMusicService = 'spotify';
         if (audioElement.paused) controlMode = 'webview';
+        updateShuffleIndicator();
     }
 
     if (!spotifyWidevineReady) {
@@ -904,8 +1026,18 @@ async function openSpotifyWebview(url) {
 
 if (spotifyWebview) {
     spotifyWebview.addEventListener('did-start-loading', () => {
+        stopSpotifyShuffle();
         if (activeWebviewService === 'spotify') showLoader();
     });
+    spotifyWebview.addEventListener('did-start-navigation', (e) => {
+        if (e.isMainFrame) stopSpotifyShuffle();
+    });
+    spotifyWebview.addEventListener('did-navigate-in-page', (e) => {
+        if (e.isMainFrame) stopSpotifyShuffle();
+    });
+    spotifyWebview.addEventListener('destroyed', () => stopSpotifyShuffle());
+    spotifyWebview.addEventListener('render-process-gone', () => stopSpotifyShuffle());
+    spotifyWebview.addEventListener('did-finish-load', () => clearLocalPause('spotify'));
     spotifyWebview.addEventListener('did-stop-loading', () => hideLoader());
     spotifyWebview.addEventListener('did-fail-load', (e) => {
         // -3 itu navigasi yang dibatalkan (mis. dialihkan), bukan kegagalan.
@@ -918,6 +1050,7 @@ if (spotifyWebview) {
 
     // Lebih cepat daripada menunggu play-state berikutnya dari spotify-preload.js.
     spotifyWebview.addEventListener('media-started-playing', () => {
+        if (awaitingLocalPause.has('spotify')) return;
         if (!audioElement.paused) audioElement.pause();
         takeOverMusicControl('spotify');
     });

@@ -22,7 +22,11 @@ if (dynamicThemeModeSelect) {
 
 toggleDynamicThemeSubOptions();
 
-function broadcastPlayerState() {
+// Perakit snapshot pemutar. Dipakai dua pembaca yang berbeda: overlay lewat
+// broadcastPlayerState di bawah, dan kapabilitas musicPlayer milik tema GUI.
+// Jangan dibuat dua salinan; begitu keduanya punya perakit sendiri, keduanya
+// akan berbeda diam-diam saat salah satunya diperbaiki.
+function buildPlayerState() {
     // state default
     let state = {
         title: "No Music",
@@ -62,8 +66,11 @@ function broadcastPlayerState() {
         }
     }
 
-    // Kirim state yang sudah benar ke main process
-    ipcRenderer.send('update-shared-player-state', state);
+    return state;
+}
+
+function broadcastPlayerState() {
+    ipcRenderer.send('update-shared-player-state', buildPlayerState());
 }
 
 ipcRenderer.on('request-player-state-for-overlay', () => {
@@ -166,9 +173,11 @@ ipcRenderer.on('forwarded-player-control-action', (event, action) => {
                 }
                 break;
             case 'play-from-playlist':
+                if (typeof prepareLocalMusicControl === 'function') prepareLocalMusicControl();
                 if (isOnlinePlaybackActive()) {
                     sendMusicCommand('playPause');
                 }
+                if (typeof stopSpotifyShuffle === 'function') stopSpotifyShuffle();
                 controlMode = 'local';
                 currentSongIndex = action.index;
                 loadSong(currentSongIndex);
