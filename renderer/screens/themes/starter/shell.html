@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="id">
+
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:;">
+    <title>Starter</title>
+
+    <!--
+        ====================================================================
+        TEMA SHELL - STARTER
+        ====================================================================
+        Berkas ini adalah seluruh tampilan menu utama saat tema ini dipakai.
+        Ia berjalan di permukaan terpisah: tidak ada Node, tidak ada akses
+        berkas, tidak ada jaringan. Satu-satunya jalan ke aplikasi adalah
+        objek `GapShell`, yang disuntikkan engine:
+
+          GapShell.onReady(cb)            -> cb dipanggil saat konteks tema siap
+          GapShell.theme.id / .name       -> identitas tema ini
+          GapShell.theme.has(nama)        -> kapabilitas itu sudah ada atau belum
+          GapShell.theme.resolveAsset(p)  -> URL aset di dalam folder tema
+          GapShell.theme.log(...)         -> tulis ke konsol aplikasi
+          GapShell.theme.storage          -> get/set/remove, milik tema ini saja
+          GapShell.nav.startGame()        -> dan openOptions, openEditor,
+                                             openCharacter, goTitle, quit
+
+        Kapabilitas lain (musik, wallpaper, profil, visualizer) belum ada di
+        versi engine ini. Periksa dengan has() sebelum memakainya, jangan
+        berasumsi dari versi aplikasi.
+
+        Cara menggarap tema sendiri:
+
+        1. Salin seluruh folder ini ke folder tema pengguna. Letaknya disebut
+           pada deskripsi opsi GUI Theme di layar Pengaturan.
+        2. Ganti nama foldernya, lalu samakan kolom "id" di theme.json dengan
+           nama folder itu. Kalau berbeda, temanya ditolak beserta alasannya.
+        3. Pilih temamu dari Pengaturan, lalu sunting berkas ini sambil
+           aplikasinya tetap terbuka: tiap kali disimpan, tampilannya dimuat
+           ulang sendiri. Manifest yang sedang salah ketik tidak menendangmu ke
+           tema Default, cuma menahan pemuatan ulang sampai benar lagi.
+
+        Aset gambar dan font ikut folder tema, dipanggil lewat resolveAsset:
+
+            gambar.src = GapShell.theme.resolveAsset('assets/latar.jpg');
+
+        Tema tidak punya akses jaringan sama sekali. Font dan gambar dari
+        alamat internet akan gagal dimuat tanpa kecuali, jadi salin berkasnya
+        ke folder tema.
+
+        Ctrl+Alt+T memaksa kembali ke tema Default. Itu jaring pengaman saat
+        tema yang sedang dikerjakan rusak, dan tidak bisa ditelan tema.
+    -->
+
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        html, body {
+            height: 100%;
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            background: radial-gradient(circle at 20% 15%, #16274d 0%, #070b16 60%);
+            color: #eaf2ff;
+            overflow: hidden;
+            user-select: none;
+        }
+
+        body {
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 48px;
+        }
+
+        header h1 { font-size: 2.4rem; letter-spacing: 1px; }
+        header p { margin-top: 8px; color: #8fa6c8; font-size: 0.95rem; }
+
+        nav { display: flex; gap: 14px; flex-wrap: wrap; }
+
+        button {
+            padding: 14px 26px;
+            border: 1px solid rgba(120, 200, 255, 0.4);
+            border-radius: 14px;
+            background: rgba(255, 255, 255, 0.06);
+            color: #eaf2ff;
+            font-size: 1rem;
+            cursor: pointer;
+            transition: transform 0.15s ease, background 0.15s ease;
+        }
+
+        button:hover { transform: translateY(-3px); background: rgba(120, 200, 255, 0.22); }
+
+        button.utama {
+            background: linear-gradient(45deg, #f3557a, #ff9a3d);
+            border: none;
+            color: #21102f;
+            font-weight: 700;
+        }
+
+        footer { color: #64789c; font-size: 0.8rem; line-height: 1.6; }
+        code { color: #8fd7ff; }
+    </style>
+</head>
+
+<body>
+    <header>
+        <h1 id="judul">Starter</h1>
+        <p id="keterangan">Tema shell contoh. Seluruh layar ini digambar tema, bukan aplikasi.</p>
+    </header>
+
+    <nav>
+        <button class="utama" data-aksi="startGame">Start Game</button>
+        <button data-aksi="openEditor">Game Editor</button>
+        <button data-aksi="openCharacter">Character</button>
+        <button data-aksi="openOptions">Options</button>
+        <button data-aksi="goTitle">Title Screen</button>
+        <button data-aksi="quit">Quit</button>
+    </nav>
+
+    <footer>
+        <div id="status">Menunggu konteks dari engine...</div>
+        <div>Ctrl+Alt+T mengembalikan tampilan ke tema Default.</div>
+    </footer>
+
+    <script>
+        GapShell.onReady((shell) => {
+            document.getElementById('judul').textContent = shell.theme.name;
+
+            // Hitung berapa kali tema ini dibuka. Sekaligus contoh penyimpanan
+            // kecil milik tema: isinya tidak pernah bercampur dengan tema lain.
+            const dibuka = (shell.theme.storage.get('dibuka') || 0) + 1;
+            shell.theme.storage.set('dibuka', dibuka);
+
+            const tersedia = ['nav', 'musicPlayer', 'wallpaper', 'profile', 'visualizer']
+                .map((nama) => `${nama}: ${shell.theme.has(nama) ? 'ada' : 'belum'}`)
+                .join('  |  ');
+
+            document.getElementById('status').textContent =
+                `engineApi ${shell.engineApi} - dibuka ${dibuka} kali - ${tersedia}`;
+
+            shell.theme.log('Tema starter siap, pembukaan ke', dibuka);
+        });
+
+        document.querySelectorAll('button[data-aksi]').forEach((tombol) => {
+            tombol.addEventListener('click', () => GapShell.nav[tombol.dataset.aksi]());
+        });
+    </script>
+</body>
+
+</html>

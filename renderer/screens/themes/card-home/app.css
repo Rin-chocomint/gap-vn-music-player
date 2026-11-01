@@ -1,0 +1,162 @@
+/* =====================================================================
+   Beranda Kartu: gaya untuk layar milik aplikasi
+
+   Berkas ini BUKAN bagian dari halaman tema. Ia disuntikkan ke dokumen
+   aplikasi, jadi yang ditata di sini adalah layar yang tetap digambar
+   aplikasi sendiri: panel Pengaturan, popup konfirmasi keluar, dan
+   notifikasi. Tanpa berkas ini, ketiganya tetap gelap bernuansa cyan
+   sementara menu utamanya terang, dan sambungannya terasa patah.
+
+   Batasnya cuma CSS. Susunan, urutan, dan isi ketiga layar itu tetap
+   milik aplikasi, dan memang begitu seharusnya: itu tempat pengguna
+   mengganti tema, termasuk saat tema yang aktif sedang kacau.
+
+   Alamat internet dilarang di berkas seperti ini dan akan membuat
+   seluruh isinya ditolak. Aset gambar ditaruh di folder tema lalu
+   ditunjuk dengan path relatif.
+   ===================================================================== */
+
+/* ---------- Panel Pengaturan ---------- */
+#options-modal.modal {
+    background-color: #f7f8fd;
+    border-right: 1px solid #e6e8f5;
+    box-shadow: 8px 0 32px rgba(46, 51, 92, 0.18);
+}
+
+#options-modal .modal-content {
+    color: #2b2f45;
+}
+
+#options-modal .options-navbar {
+    background-color: #ffffff;
+    border-right: 1px solid #e6e8f5;
+}
+
+#options-modal .options-navbar-item {
+    color: #5c6484;
+    border-bottom: 1px solid #f0f1f8;
+    border-radius: 10px;
+    font-size: 1rem;
+}
+
+#options-modal .options-navbar-item:hover,
+#options-modal .options-navbar-item.active {
+    background-color: #eceaff;
+    color: #4b45c6;
+    border-left: 4px solid #6c63ff;
+}
+
+#options-modal .option-group-title {
+    color: #2b2f45;
+    border-bottom: 1px solid #e6e8f5;
+}
+
+#options-modal .option-row,
+#options-modal .option-row-checkbox {
+    background-color: #ffffff;
+    border: 1px solid #e6e8f5;
+    border-radius: 14px;
+    color: #2b2f45;
+}
+
+#options-modal .option-row:hover,
+#options-modal .option-row-checkbox:hover {
+    border-color: #c9c4ff;
+}
+
+#options-modal .label-text,
+#options-modal .label-text-wrapper,
+#options-modal label,
+#options-modal p,
+#options-modal span {
+    color: #2b2f45;
+}
+
+#options-modal select,
+#options-modal input[type="number"],
+#options-modal input[type="text"] {
+    background-color: #ffffff;
+    border: 1px solid #d9dcef;
+    border-radius: 10px;
+    color: #2b2f45;
+}
+
+#options-modal input[type="range"] {
+    accent-color: #6c63ff;
+}
+
+#options-modal .sub-options-box {
+    background-color: #f2f3fb;
+    border: 1px solid #e6e8f5;
+    border-radius: 14px;
+}
+
+#options-modal #option-description-box {
+    background-color: #ffffff;
+    border: 1px solid #e6e8f5;
+    border-radius: 14px;
+    color: #5c6484;
+}
+
+#options-modal #option-description-text {
+    color: #5c6484;
+}
+
+#options-modal .buttons-row button {
+    background-color: #6c63ff;
+    border: none;
+    border-radius: 999px;
+    color: #ffffff;
+    box-shadow: 0 6px 14px rgba(108, 99, 255, 0.28);
+}
+
+#options-modal .buttons-row button:hover {
+    background-color: #5a51ef;
+}
+
+#options-modal .debug-button,
+#options-modal .remember-setting-btn,
+#options-modal .clear-remember-setting-btn {
+    background-color: #ffffff;
+    border: 1px solid #d9dcef;
+    border-radius: 999px;
+    color: #4b45c6;
+}
+
+/* ---------- Konfirmasi keluar ---------- */
+.custom-popup-content {
+    background: #ffffff;
+    border: 1px solid #e6e8f5;
+    border-radius: 22px;
+    color: #2b2f45;
+    box-shadow: 0 24px 60px rgba(46, 51, 92, 0.25);
+}
+
+.custom-popup-content h2,
+.custom-popup-content p {
+    color: #2b2f45;
+}
+
+.popup-btn-danger {
+    background: #ff6b8a;
+    color: #ffffff;
+}
+
+.popup-btn-secondary {
+    background: #eceaff;
+    color: #4b45c6;
+}
+
+/* ---------- Notifikasi ---------- */
+.notification {
+    background: #ffffff;
+    border: 1px solid #e6e8f5;
+    border-radius: 16px;
+    color: #2b2f45;
+    box-shadow: 0 12px 30px rgba(46, 51, 92, 0.18);
+}
+
+.notification-message,
+.notification-details {
+    color: #2b2f45;
+}

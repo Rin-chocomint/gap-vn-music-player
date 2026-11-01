@@ -233,13 +233,11 @@ ipcRenderer.on("fullscreen-status-changed", (newIsFullscreen) => {
 
 //------------------- ( end sinkron status fullscreen dari main process ) -------------------------//
 
-//------------------- ( buka menu options + sync value saat dibuka ) -------------------------//
-optionsMenu.addEventListener('click', async () => {
-    optionsModal.classList.remove('hidden');
-    requestAnimationFrame(() => {
-        optionsModal.classList.add('open');
-    });
-
+// Sinkron kontrol modal Pengaturan dengan setelan tersimpan dan keadaan jendela.
+// Dipakai saat modal dibuka DAN oleh Pengaturan milik tema (theme-options.js).
+// Apply membaca semua kontrol modal termasuk resolusi, jadi Apply tanpa sinkron
+// ini me-resize jendela ke nilai bawaan dropdown, bukan ukuran yang sedang dipakai.
+async function syncOptionsUiFromSettings() {
     // Set status fullscreen saat menu dibuka
     const isFullscreen = await ipcRenderer.invoke('get-fullscreen-status');
     fullscreenCheckbox.checked = isFullscreen;
@@ -335,7 +333,16 @@ optionsMenu.addEventListener('click', async () => {
     if (optionsPaneDarknessSlider) optionsPaneDarknessSlider.value = savedDarkness;
     if (optionsPaneFollowMusicCheckbox) optionsPaneFollowMusicCheckbox.checked = savedFollowMusic;
     if (enableHiddenSettingsCheckbox) enableHiddenSettingsCheckbox.checked = savedEnableHiddenSettings;
+}
 
+//------------------- ( buka menu options + sync value saat dibuka ) -------------------------//
+optionsMenu.addEventListener('click', async () => {
+    optionsModal.classList.remove('hidden');
+    requestAnimationFrame(() => {
+        optionsModal.classList.add('open');
+    });
+
+    await syncOptionsUiFromSettings();
 
     // Default ke pane pertama (Game) saat membuka
     optionsNavbarItems.forEach(item => item.classList.remove('active'));
@@ -531,7 +538,7 @@ applyOptionsBtn.addEventListener('click', async () => {
     ipcRenderer.send('set-mini-player-feature-enabled', miniPlayerEnabledVal);
 
     // Debug overlay
-    ipcRenderer.send('save-settings', { showLogOverlay: toggleLogOverlayCheckbox.checked });
+    ipcRenderer.send('save-settings', { showLogOverlay: document.getElementById('toggle-log-overlay-checkbox')?.checked === true });
 
     if (idleReturn) {
         resetIdleTimer(); // Fungsi ini harus sudah ada dari kodemu
@@ -1613,6 +1620,9 @@ wallpaperSettings.addEventListener('mouseleave', hidePanel);
 // --- Engine Musik Player --- //
 let currentSongIndex = 0;
 let isShuffleOn = false;
+let onlineShuffleEnabled = null;
+let shuffleIndicatorKey = null;
+let shuffleIndicatorTimer = null;
 let controlMode = 'local';
 let shufflePlaylist = [];
 let playedHistory = [];
@@ -1643,6 +1653,7 @@ const playlistToggleButton = document.getElementById('playlist-toggle-btn');
 
 // --- Prosedur Fungsi-Fungsi Musik Player --- //
 function updateMusicUI() {
+    updateShuffleIndicator();
     if (controlMode === 'local') {
         updatePlaylistHighlight();
         if (!audioElement.paused) {
@@ -1701,21 +1712,29 @@ function renderPlaylist() {
         const li = document.createElement('li');
         li.textContent = song.title;
 
-        li.addEventListener('click', () => {
-            controlMode = 'local';
-
-            // Hentikan webview jika sedang berjalan
-            if (isOnlinePlaybackActive()) {
-                sendMusicCommand('playPause');
-            }
-
-            currentSongIndex = index;
-            loadSong(currentSongIndex);
-            audioElement.play();
-        });
+        li.addEventListener('click', () => playLocalSongAt(index));
         playlistElement.appendChild(li);
     });
     updatePlaylistHighlight();
+}
+
+// Satu jalur memutar lagu lokal dari daftar: klik daftar Default dan perintah
+// musicPlayer.playIndex() milik tema. Urutannya sama dengan klik daftar: guard
+// sumber online dipasang dulu, baru lagu lokal dimulai.
+function playLocalSongAt(index) {
+    if (typeof stopSpotifyShuffle === 'function') stopSpotifyShuffle();
+    if (typeof prepareLocalMusicControl === 'function') prepareLocalMusicControl();
+    controlMode = 'local';
+    updateShuffleIndicator();
+
+    // Hentikan webview jika sedang berjalan
+    if (isOnlinePlaybackActive()) {
+        sendMusicCommand('playPause');
+    }
+
+    currentSongIndex = index;
+    loadSong(currentSongIndex);
+    audioElement.play();
 }
 
 function renderOnlinePlaylist() {
@@ -1775,9 +1794,11 @@ function switchToOnlineView() {
 }
 
 function playOnlineSongByTitle(targetTitle) {
+    if (typeof stopSpotifyShuffle === 'function') stopSpotifyShuffle();
     if (controlMode !== 'webview' || !audioElement.paused) {
         console.log("Mengalihkan ke mode webview, menghentikan pemutar lokal.");
         controlMode = 'webview';
+        updateShuffleIndicator();
         audioElement.pause();
         audioElement.src = '';
         updateMusicUI();
@@ -1990,83 +2011,70 @@ function sendDataToMiniPlayer() {
     ipcRenderer.send('update-mini-player-data', songData);
 }
 
-// ---- Listener elemen Musik Player saat tidak ter-Expand ---- //
-document.getElementById('prev-music').addEventListener('click', () => {
-    currentSongIndex = (currentSongIndex - 1 + songs.length) % songs.length;
-    loadSong(currentSongIndex);
-    audioElement.play();
-    updateMusicUI();
-    document.getElementById('prev-music').addEventListener('click', () => {
-        if (controlMode === 'webview') {
-            webview.send('remote-prev');
-        } else {
-            currentSongIndex = (currentSongIndex - 1 + songs.length) % songs.length;
-            loadSong(currentSongIndex);
-            audioElement.play();
-            updateMusicUI();
-        }
-        broadcastPlayerState();
-    });
-});
+function updateShuffleIndicator(forceText = false) {
+    const onlineService = typeof controlledMusicService === 'undefined' ? null : controlledMusicService;
+    const spotifyState = typeof spotifyShuffleBridge === 'undefined' || !spotifyShuffleBridge ? null : spotifyShuffleBridge.getState();
+    const enabled = controlMode === 'local' ? isShuffleOn
+        : onlineService === 'ytmusic' ? onlineShuffleEnabled
+            : onlineService === 'spotify' && spotifyState ? (spotifyState.phase === 'stopped' ? false : spotifyState.phase === 'ready' ? spotifyState.enabled : null) : null;
+    const key = `${controlMode}:${onlineService}:${enabled}`;
+    const changed = key !== shuffleIndicatorKey;
+    shuffleIndicatorKey = key;
 
-document.getElementById('next-music').addEventListener('click', () => {
-    if (isShuffleOn) {
-        currentSongIndex = getNextShuffleSongIndex();
-        document.getElementById('next-music').addEventListener('click', () => {
-            if (controlMode === 'webview') {
-                webview.send('remote-next');
-            } else {
-                if (isShuffleOn) currentSongIndex = getNextShuffleSongIndex();
-                else currentSongIndex = (currentSongIndex + 1) % songs.length;
-                loadSong(currentSongIndex);
-                audioElement.play();
-                updateMusicUI();
-            }
-            broadcastPlayerState();
-        });
-    } else {
-        currentSongIndex = (currentSongIndex + 1) % songs.length;
+    const buttons = ['shuffle-music', 'shuffle-music-expanded']
+        .map((id) => document.getElementById(id)).filter(Boolean);
+    for (const button of buttons) {
+        button.style.color = enabled === true ? 'cyan' : 'white';
+        const labelName = controlMode === 'webview' && onlineService === 'spotify' ? 'Acak Spotify di aplikasi' : 'Acak';
+        button.setAttribute('aria-label', enabled === null ? `${labelName}: status tidak diketahui` : `${labelName}: ${enabled ? 'ON' : 'OFF'}`);
     }
-    loadSong(currentSongIndex);
-    audioElement.play();
-    updateMusicUI(); // Ini biar tombol play pause nya ke update statusnya
-});
+    if (!changed && !forceText) return;
+    clearTimeout(shuffleIndicatorTimer);
+    for (const button of buttons) {
+        let label = button.querySelector('.shuffle-text');
+        if (!label) {
+            label = document.createElement('span');
+            label.className = 'shuffle-text';
+            button.appendChild(label);
+        }
+        label.style.transition = '';
+        label.style.opacity = '1';
+        label.textContent = enabled === null ? '?' : enabled ? 'ON' : 'OFF';
+    }
+    shuffleIndicatorTimer = setTimeout(() => {
+        for (const button of buttons) {
+            const label = button.querySelector('.shuffle-text');
+            if (label) {
+                label.style.transition = 'opacity 0.5s ease-out';
+                label.style.opacity = '0';
+            }
+        }
+    }, 1500);
+}
 
-
-document.getElementById('shuffle-music').addEventListener('click', () => {
+function toggleShuffle() {
     if (controlMode === 'webview') {
-        console.warn("Shuffle control for webview not fully implemented.");
+        if (typeof controlledMusicService !== 'undefined' && controlledMusicService === 'spotify' && typeof toggleSpotifyShuffle === 'function') {
+            toggleSpotifyShuffle();
+            return;
+        }
+        if (typeof controlledMusicService !== 'undefined' && controlledMusicService === 'ytmusic') {
+            onlineShuffleEnabled = null;
+        }
+        updateShuffleIndicator(true);
+        try {
+            sendMusicCommand('shuffle').catch(() => updateShuffleIndicator(true));
+        } catch (err) {
+            updateShuffleIndicator(true);
+        }
     } else {
         isShuffleOn = !isShuffleOn;
-        const shuffleButton = document.getElementById('shuffle-music');
-
-        if (!shuffleButton.querySelector('.shuffle-text')) {
-            shuffleButton.innerHTML = '🔀 <span class="shuffle-text"></span>';
-        }
-
-        const shuffleText = shuffleButton.querySelector('.shuffle-text');
-
-        shuffleButton.style.color = isShuffleOn ? 'cyan' : 'white';
-        shuffleText.textContent = isShuffleOn ? 'ON' : 'OFF';
-
-        // Tampilkan teks dengan opacity
-        shuffleText.style.opacity = '1';
-        shuffleText.style.transition = 'opacity 0.5s ease-in';
-
-        // Hilangkan teks setelah beberapa detik
-        setTimeout(() => {
-            shuffleText.style.transition = 'opacity 0.5s ease-out';
-            shuffleText.style.opacity = '0';
-            setTimeout(() => {
-                shuffleText.textContent = '';
-            }, 500);
-        }, 1500);
-
-        if (isShuffleOn) {
-            playedHistory = [];
-        }
+        if (isShuffleOn) playedHistory = [];
+        updateShuffleIndicator(true);
     }
-});
+}
+
+document.getElementById('shuffle-music').addEventListener('click', toggleShuffle);
 
 // --- Listener elemen Musik Player saat ada webview (tidak ter-Expand) --- //
 document.getElementById('play-pause').addEventListener('click', () => {
@@ -2185,40 +2193,7 @@ document.getElementById("next-music-expanded").addEventListener("click", () => {
     }
 });
 
-document.getElementById("shuffle-music-expanded").addEventListener("click", () => {
-    if (controlMode === 'webview') {
-        console.warn("Shuffle control for webview not fully implemented.");
-    } else {
-        isShuffleOn = !isShuffleOn;
-        const shuffleButton = document.getElementById("shuffle-music-expanded");
-
-        if (!shuffleButton.querySelector(".shuffle-text")) {
-            shuffleButton.innerHTML = "🔀 <span class='shuffle-text'></span>";
-        }
-
-        const shuffleText = shuffleButton.querySelector(".shuffle-text");
-
-        shuffleButton.style.color = isShuffleOn ? "cyan" : "white";
-        shuffleText.textContent = isShuffleOn ? "ON" : "OFF";
-
-        // Tampilkan teks dengan opacity
-        shuffleText.style.opacity = "1";
-        shuffleText.style.transition = "opacity 0.5s ease-in";
-
-        // Hilangkan teks setelah beberapa detik
-        setTimeout(() => {
-            shuffleText.style.transition = "opacity 0.5s ease-out";
-            shuffleText.style.opacity = "0";
-            setTimeout(() => {
-                shuffleText.textContent = "";
-            }, 500);
-        }, 1500);
-
-        if (isShuffleOn) {
-            playedHistory = [];
-        }
-    }
-});
+document.getElementById('shuffle-music-expanded').addEventListener('click', toggleShuffle);
 
 // Volume
 volumeSlider.addEventListener('input', (e) => {

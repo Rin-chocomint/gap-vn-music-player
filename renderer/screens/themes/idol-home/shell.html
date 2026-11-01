@@ -1,0 +1,1434 @@
+<!DOCTYPE html>
+<html lang="id">
+
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:;">
+    <title>Idol Home</title>
+
+    <!--
+        ====================================================================
+        TEMA SHELL - IDOL HOME
+        ====================================================================
+        Layar beranda bergaya game idol: panel kertas grafik di kiri (profil,
+        bilah level dan lagu, kartu catatan, kartu lagu), ilustrasi karakter di
+        tengah, tombol ikon bulat di kanan, lencana stiker "Mulai Main", dan
+        bilah tab di bawah.
+
+        Ilustrasi karakternya adalah wallpaper aplikasi sendiri. Manifest
+        meminta `"wallpaper": "builtin"`, jadi permukaan tema tembus pandang
+        dan halaman ini sengaja TIDAK mengecat latar body. Area tengah dibiarkan
+        kosong supaya karakternya terlihat.
+
+        Tidak ada berkas gambar di folder ini; semua bentuk dari CSS dan SVG
+        sebaris. Teks bergaris tebal di tepi panel kiri cuma hiasan.
+
+        Ctrl+Alt+T memaksa kembali ke tema Default.
+    -->
+
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        :root {
+            --biru: #2d55e8;
+            --biru-tua: #1c37a8;
+            --biru-muda: #dbe6ff;
+            --merah-muda: #ff3fa4;
+            --hijau: #2fd67a;
+            --kertas: #f8faff;
+            --tinta: #1d2a5c;
+            --garis-kertas: rgba(45, 85, 232, 0.16);
+        }
+
+        html, body { height: 100%; }
+
+        body {
+            /* Tanpa latar: wallpaper aplikasi di belakang adalah ilustrasinya. */
+            background: transparent;
+            font-family: 'Segoe UI', 'Yu Gothic UI', system-ui, sans-serif;
+            color: var(--tinta);
+            overflow: hidden;
+            user-select: none;
+            position: relative;
+        }
+
+        button { font: inherit; color: inherit; cursor: pointer; }
+
+        /* ---------- Panel kertas grafik kiri ---------- */
+        .panel-kiri {
+            position: absolute;
+            left: 0;
+            top: 0;
+            bottom: 0;
+            width: clamp(330px, 30vw, 440px);
+            padding: 26px 28px 110px 64px;
+            background-color: var(--kertas);
+            background-image:
+                linear-gradient(var(--garis-kertas) 1px, transparent 1px),
+                linear-gradient(90deg, var(--garis-kertas) 1px, transparent 1px);
+            background-size: 18px 18px;
+            box-shadow: 10px 0 30px rgba(20, 40, 120, 0.25);
+            display: flex;
+            flex-direction: column;
+            gap: 18px;
+            overflow: hidden;
+        }
+
+        /* Teks hiasan bergaris tebal di tepi kiri, dibaca dari bawah ke atas. */
+        .teks-tepi {
+            position: absolute;
+            left: 6px;
+            bottom: 120px;
+            transform-origin: left bottom;
+            transform: rotate(-90deg) translateY(100%);
+            white-space: nowrap;
+            font-size: 44px;
+            font-weight: 900;
+            letter-spacing: 2px;
+            color: transparent;
+            -webkit-text-stroke: 1.6px rgba(45, 85, 232, 0.55);
+            pointer-events: none;
+        }
+
+        .profil { display: flex; align-items: center; gap: 14px; }
+
+        .avatar {
+            width: 66px;
+            height: 66px;
+            border-radius: 50%;
+            border: 3px solid var(--biru);
+            background: radial-gradient(circle at 35% 30%, #ffe1f1, #ffb3d9);
+            overflow: hidden;
+            flex: none;
+            box-shadow: 0 0 0 4px #fff, 0 6px 14px rgba(29, 55, 168, 0.25);
+        }
+
+        .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .avatar img[hidden] { display: none; }
+
+        .nama {
+            flex: 1;
+            min-width: 0;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            border-bottom: 2px solid var(--biru);
+            padding-bottom: 4px;
+            font-weight: 700;
+            font-size: 1.05rem;
+        }
+
+        .nama span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+        .nama button {
+            margin-left: auto;
+            border: none;
+            background: none;
+            color: var(--biru);
+            padding: 2px;
+            display: grid;
+        }
+
+        .bintang { position: absolute; color: var(--hijau); pointer-events: none; }
+
+        .statistik { display: flex; flex-direction: column; gap: 4px; }
+        .statistik .judul { font-size: 0.82rem; font-weight: 700; color: var(--biru-tua); letter-spacing: 0.5px; }
+        .statistik .baris { display: flex; align-items: center; gap: 10px; }
+
+        .angka-besar {
+            font-size: 2rem;
+            font-weight: 900;
+            line-height: 1;
+            min-width: 2ch;
+            color: var(--merah-muda);
+            -webkit-text-stroke: 1px var(--biru-tua);
+        }
+
+        .angka-besar.hijau { color: var(--hijau); }
+
+        .pil-bar {
+            position: relative;
+            flex: 1;
+            height: 26px;
+            border-radius: 999px;
+            background: #fff;
+            border: 3px solid var(--biru);
+            box-shadow: 0 3px 0 var(--biru-tua);
+            overflow: hidden;
+        }
+
+        .pil-bar i {
+            position: absolute;
+            inset: 0 auto 0 0;
+            width: 0;
+            background: linear-gradient(90deg, #ff7ac4, var(--merah-muda));
+            transition: width 0.4s ease;
+        }
+
+        .pil-bar.hijau i { background: linear-gradient(90deg, #7cf0ad, var(--hijau)); }
+
+        /* Bilah lagu bisa diklik dan diseret untuk melompat. Kelas ini baru dipasang
+           kalau durasinya sudah diketahui, jadi bilah yang mati tidak berkesan bisa dipencet. */
+        .pil-bar.seekable { cursor: pointer; touch-action: none; }
+        .pil-bar.seekable:hover i { filter: saturate(1.3) brightness(1.04); }
+        .pil-bar.seekable:active { transform: translateY(2px); box-shadow: 0 1px 0 var(--biru-tua); }
+        .pil-bar.scrubbing i { transition: none; }
+
+        .pil-bar span {
+            position: relative;
+            display: block;
+            text-align: center;
+            line-height: 20px;
+            font-size: 0.82rem;
+            font-weight: 700;
+            color: var(--tinta);
+        }
+
+        /* ---------- Kartu bertab ---------- */
+        .kartu-tab {
+            position: relative;
+            margin-top: 12px;
+            background: #fff;
+            border: 3px solid var(--biru);
+            border-radius: 20px;
+            box-shadow: 0 5px 0 var(--biru-tua), 0 10px 24px rgba(29, 55, 168, 0.18);
+            padding: 22px 18px 16px;
+        }
+
+        .kartu-tab .tab-label {
+            position: absolute;
+            top: -14px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: var(--biru);
+            color: #fff;
+            font-size: 0.78rem;
+            font-weight: 700;
+            padding: 4px 18px;
+            border-radius: 10px 10px 4px 4px;
+            white-space: nowrap;
+        }
+
+        .catatan { display: flex; gap: 12px; align-items: center; }
+        .catatan svg { flex: none; color: var(--biru); }
+        .catatan p { font-size: 0.88rem; font-weight: 600; line-height: 1.5; color: var(--tinta); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+
+        .kartu-lagu {
+            position: relative;
+            transform: rotate(-3deg);
+            margin: 8px 6px 0;
+            background: #fff;
+            border: 3px solid var(--biru);
+            border-radius: 18px;
+            box-shadow: 0 5px 0 var(--biru-tua), 0 10px 24px rgba(29, 55, 168, 0.18);
+            overflow: hidden;
+            display: grid;
+            grid-template-columns: 96px minmax(0, 1fr);
+        }
+
+        .kartu-lagu .tag {
+            position: absolute;
+            top: 8px;
+            left: -6px;
+            background: var(--merah-muda);
+            color: #fff;
+            font-size: 0.72rem;
+            font-weight: 800;
+            padding: 3px 14px 3px 12px;
+            transform: skewX(-12deg);
+            z-index: 1;
+        }
+
+        .kartu-lagu .sampul {
+            width: 96px;
+            height: 96px;
+            background: linear-gradient(135deg, #b9cbff, #ffc4e4);
+        }
+
+        .kartu-lagu .sampul img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .kartu-lagu .sampul img[hidden] { display: none; }
+        .kartu-lagu .info { padding: 12px 12px 10px; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+        .kartu-lagu b { font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .kartu-lagu small { font-size: 0.75rem; color: #5a6aa8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+        .kendali { display: flex; align-items: center; gap: 6px; margin-top: auto; }
+
+        .kendali button {
+            flex: none;
+            width: 30px;
+            height: 30px;
+            padding: 0;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            border: 2px solid var(--biru);
+            background: #fff;
+            color: var(--biru);
+            box-shadow: 0 2px 0 var(--biru-tua);
+            transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.14s ease;
+        }
+
+        .kendali button svg { display: block; width: 14px; height: 14px; }
+        .kendali button:hover { background: var(--biru-muda); }
+        .kendali button:active { transform: translateY(2px); box-shadow: 0 0 0 var(--biru-tua); }
+
+        .kendali .putar { width: 38px; height: 38px; background: var(--biru); color: #fff; }
+        .kendali .putar:hover { background: #4a72ff; }
+        .kendali .putar svg { width: 18px; height: 18px; }
+
+        /* Dua ikon sekaligus ada di tombol; kelas `berbunyi` yang memilih mana yang tampil. */
+        .kendali .putar .ikon-jeda { display: none; }
+        .kendali .putar.berbunyi .ikon-putar { display: none; }
+        .kendali .putar.berbunyi .ikon-jeda { display: block; }
+
+        @keyframes pop {
+            0% { transform: scale(1); }
+            45% { transform: scale(1.18); }
+            100% { transform: scale(1); }
+        }
+
+        @keyframes masuk-geser {
+            from { opacity: 0; transform: translateX(10px); }
+            to { opacity: 1; transform: none; }
+        }
+
+        @keyframes masuk-sampul {
+            from { opacity: 0; transform: scale(1.12); }
+            to { opacity: 1; transform: none; }
+        }
+
+        .pop { animation: pop 0.28s ease; }
+        .kartu-lagu .info.baru b, .kartu-lagu .info.baru small { animation: masuk-geser 0.3s ease; }
+        /* Gambar yang tadinya hidden lalu tampil memutar animasinya lagi, jadi sampul baru selalu masuk halus. */
+        .kartu-lagu .sampul img:not([hidden]) { animation: masuk-sampul 0.35s ease; }
+
+        /* ---------- Kartu lagu terbuka: antrean di dalam tema ---------- */
+        .kartu-lagu { transition: transform 0.25s ease; }
+        .kartu-lagu.terbuka { transform: rotate(0deg); grid-template-rows: auto minmax(0, 1fr); }
+        .kendali button[aria-expanded="true"] { background: var(--biru); color: #fff; }
+
+        .antrean {
+            display: none;
+            grid-column: 1 / -1;
+            min-height: 0;
+            flex-direction: column;
+            border-top: 2px dashed var(--biru-muda);
+        }
+
+        .kartu-lagu.terbuka .antrean { display: flex; animation: masuk-turun 0.25s ease; }
+
+        @keyframes masuk-turun {
+            from { opacity: 0; transform: translateY(-8px); }
+            to { opacity: 1; transform: none; }
+        }
+
+        /* Catatan memberi tempat saat layar pendek: tanpa ini daftar lagu cuma sempat
+           tampil satu dua baris di jendela 720p. */
+        @media (max-height: 820px) {
+            .panel-kiri.lagu-terbuka .kartu-tab { display: none; }
+        }
+
+        /* Di bawah ini bilah Level ikut mengalah. Bilah Lagu tetap: ia yang dipakai untuk seek. */
+        @media (max-height: 700px) {
+            .panel-kiri.lagu-terbuka .tingkat { display: none; }
+        }
+
+        .tab-antrean { display: flex; gap: 6px; padding: 10px 12px 6px; }
+
+        .tab-antrean button {
+            flex: 1;
+            border: 2px solid var(--biru);
+            border-radius: 999px;
+            background: #fff;
+            color: var(--biru);
+            padding: 4px 0;
+            font-size: 0.74rem;
+            font-weight: 800;
+            box-shadow: 0 2px 0 var(--biru-tua);
+            transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.14s ease;
+        }
+
+        .tab-antrean button:hover { background: var(--biru-muda); }
+        .tab-antrean button:active { transform: translateY(2px); box-shadow: 0 0 0 var(--biru-tua); }
+        .tab-antrean button[aria-selected="true"] { background: var(--biru); color: #fff; }
+
+        .daftar-lagu {
+            flex: 1 1 auto;
+            min-height: 0;
+            overflow-y: auto;
+            padding: 2px 8px 6px;
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+        }
+
+        .daftar-lagu::-webkit-scrollbar { width: 8px; }
+        .daftar-lagu::-webkit-scrollbar-track { background: var(--biru-muda); border-radius: 999px; }
+        .daftar-lagu::-webkit-scrollbar-thumb { background: var(--biru); border-radius: 999px; }
+
+        .baris-lagu {
+            flex: none;
+            display: grid;
+            grid-template-columns: 22px minmax(0, 1fr) 18px;
+            align-items: center;
+            gap: 8px;
+            text-align: left;
+            border: 2px solid transparent;
+            border-radius: 12px;
+            background: transparent;
+            padding: 5px 8px;
+            color: var(--tinta);
+            transition: background 0.12s ease, transform 0.1s ease;
+        }
+
+        .baris-lagu:hover { background: var(--biru-muda); }
+        .baris-lagu:active { transform: scale(0.98); }
+        .baris-lagu .no { font-size: 0.78rem; font-weight: 900; text-align: center; color: #7f8fc8; }
+        .baris-lagu .jd { min-width: 0; display: flex; flex-direction: column; }
+        .baris-lagu .jd b { font-size: 0.8rem; }
+        .baris-lagu .jd small { font-size: 0.7rem; }
+        .baris-lagu.sedang { background: var(--biru); border-color: var(--biru-tua); color: #fff; }
+        .baris-lagu.sedang .no, .baris-lagu.sedang .jd small { color: #d7e2ff; }
+
+        /* Penanda "sedang diputar": tiga batang yang bergerak hanya saat lagunya berbunyi. */
+        .eq { display: flex; align-items: flex-end; gap: 2px; height: 14px; }
+        .eq i { width: 3px; height: 35%; border-radius: 2px; background: #fff; }
+        .baris-lagu:not(.sedang) .eq { visibility: hidden; }
+        .kartu-lagu.berbunyi .sedang .eq i { animation: eq 0.8s ease-in-out infinite; }
+        .kartu-lagu.berbunyi .sedang .eq i:nth-child(2) { animation-delay: 0.2s; }
+        .kartu-lagu.berbunyi .sedang .eq i:nth-child(3) { animation-delay: 0.4s; }
+
+        @keyframes eq {
+            0%, 100% { height: 30%; }
+            50% { height: 100%; }
+        }
+
+        .kosong {
+            padding: 14px 12px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 8px;
+            text-align: center;
+            font-size: 0.78rem;
+            font-weight: 700;
+            color: #5a6aa8;
+        }
+
+        .kosong .layanan { width: 100%; min-width: 0; font-size: 0.8rem; }
+
+        /* ---------- Pilihan layanan musik online ---------- */
+        .pilih-online {
+            position: absolute;
+            /* Sejajar tombol Online: tombol pertama 82px + jarak 14px di bawah tepi atas 14px. */
+            top: 112px;
+            right: 118px;
+            z-index: 3;
+            display: none;
+            flex-direction: column;
+            gap: 8px;
+            padding: 12px;
+            background: #fff;
+            border: 3px solid var(--biru);
+            border-radius: 20px;
+            box-shadow: 0 5px 0 var(--biru-tua), 0 10px 24px rgba(10, 20, 80, 0.3);
+        }
+
+        .pilih-online.terbuka { display: flex; animation: bicara 0.25s ease; }
+
+        /* Ekor menunjuk ke tombol Online di kanannya. */
+        .pilih-online::after {
+            content: "";
+            position: absolute;
+            top: 32px;
+            right: -10px;
+            width: 14px;
+            height: 14px;
+            background: #fff;
+            border-top: 3px solid var(--biru);
+            border-right: 3px solid var(--biru);
+            transform: rotate(45deg);
+        }
+
+        .pilih-online .judul-kecil { padding: 0 4px; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.5px; color: var(--biru-tua); }
+
+        .layanan {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            min-width: 200px;
+            padding: 6px 16px 6px 6px;
+            border: 2px solid var(--biru);
+            border-radius: 999px;
+            background: #fff;
+            font-size: 0.9rem;
+            font-weight: 800;
+            text-align: left;
+            color: var(--tinta);
+            box-shadow: 0 3px 0 var(--biru-tua);
+            transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.14s ease;
+        }
+
+        .layanan:hover { background: var(--biru-muda); }
+        .layanan:active { transform: translateY(2px); box-shadow: 0 1px 0 var(--biru-tua); }
+        .layanan .logo { flex: none; width: 32px; height: 32px; display: block; }
+        .layanan .logo svg { display: block; width: 100%; height: 100%; }
+
+        .alat-lagu {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 8px 12px 10px;
+            border-top: 2px dashed var(--biru-muda);
+        }
+
+        .bulat-kecil {
+            flex: none;
+            width: 28px;
+            height: 28px;
+            padding: 0;
+            display: grid;
+            place-items: center;
+            border-radius: 50%;
+            border: 2px solid var(--biru);
+            background: #fff;
+            color: var(--biru);
+            box-shadow: 0 2px 0 var(--biru-tua);
+            transition: transform 0.1s ease, box-shadow 0.1s ease, background 0.14s ease;
+        }
+
+        .bulat-kecil svg { display: block; width: 14px; height: 14px; }
+        .bulat-kecil:hover { background: var(--biru-muda); }
+        .bulat-kecil:active { transform: translateY(2px); box-shadow: none; }
+        .bulat-kecil[aria-pressed="true"] { background: var(--merah-muda); color: #fff; }
+
+        .alat-lagu .ikon-vol { flex: none; width: 18px; height: 18px; color: var(--biru); }
+
+        /* Bilah volume: isinya diwarnai lewat --isi yang diisi skrip, karena range native
+           tidak punya pseudo-elemen untuk bagian yang sudah terisi di Chromium. */
+        .volume {
+            flex: 1;
+            min-width: 0;
+            height: 18px;
+            appearance: none;
+            -webkit-appearance: none;
+            background: transparent;
+            cursor: pointer;
+        }
+
+        .volume::-webkit-slider-runnable-track {
+            height: 12px;
+            border-radius: 999px;
+            border: 2px solid var(--biru);
+            background: linear-gradient(90deg, var(--hijau) var(--isi, 100%), #fff var(--isi, 100%));
+            box-shadow: 0 2px 0 var(--biru-tua);
+        }
+
+        .volume::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 18px;
+            height: 18px;
+            margin-top: -5px;
+            border-radius: 50%;
+            border: 3px solid var(--biru);
+            background: #fff;
+            box-shadow: 0 2px 0 var(--biru-tua);
+        }
+
+        /* ---------- Kanan atas: pil status ---------- */
+        .pil-atas {
+            position: absolute;
+            top: 18px;
+            right: 128px;
+            display: flex;
+            gap: 14px;
+        }
+
+        .pil {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            min-width: 150px;
+            padding: 3px 18px 3px 3px;
+            border-radius: 999px;
+            background: var(--biru-tua);
+            color: #fff;
+            font-weight: 700;
+            font-size: 0.95rem;
+            box-shadow: 0 4px 12px rgba(10, 20, 80, 0.35);
+        }
+
+        .pil .ikon-pil {
+            width: 34px;
+            height: 34px;
+            border-radius: 50%;
+            display: grid;
+            place-items: center;
+            background: #fff;
+            color: var(--biru);
+            border: 2px solid #ffd54a;
+        }
+
+        .pil span:last-child { margin-left: auto; }
+
+        /* ---------- Kanan: tombol ikon bulat ---------- */
+        .kolom-ikon {
+            position: absolute;
+            top: 14px;
+            right: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }
+
+        .ikon-bulat {
+            width: 82px;
+            height: 82px;
+            border-radius: 50%;
+            border: 3px solid #fff;
+            background: radial-gradient(circle at 35% 30%, #4f78ff, var(--biru) 60%, var(--biru-tua));
+            color: #fff;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 2px;
+            box-shadow: 0 5px 0 var(--biru-tua), 0 8px 18px rgba(10, 20, 80, 0.35);
+            transition: transform 0.14s ease;
+        }
+
+        .ikon-bulat:hover { transform: translateY(-3px); }
+        .ikon-bulat:active { transform: translateY(2px); box-shadow: 0 2px 0 var(--biru-tua), 0 4px 10px rgba(10, 20, 80, 0.35); }
+        .ikon-bulat span { font-size: 0.72rem; font-weight: 800; letter-spacing: 0.3px; text-shadow: 0 1px 0 var(--biru-tua); }
+
+        /* ---------- Balon ucapan ---------- */
+        .balon {
+            position: absolute;
+            top: 15%;
+            left: 58%;
+            max-width: 340px;
+            padding: 18px 26px;
+            background: #fff;
+            border-radius: 40px;
+            box-shadow: 0 8px 24px rgba(10, 20, 80, 0.25);
+            font-size: 0.98rem;
+            font-weight: 700;
+            line-height: 1.6;
+            color: var(--tinta);
+            /* Di atas lencana dan tombol kanan: balon yang sudah diseret ke sana
+               harus tetap bisa dipegang lagi, tidak terkubur di bawahnya. */
+            z-index: 2;
+            cursor: grab;
+            touch-action: none;
+            transition: box-shadow 0.15s ease;
+        }
+
+        .balon.menyeret { cursor: grabbing; box-shadow: 0 14px 30px rgba(10, 20, 80, 0.38); }
+        .balon.bicara { animation: bicara 0.3s ease; }
+
+        @keyframes bicara {
+            0% { transform: scale(0.94); }
+            60% { transform: scale(1.03); }
+            100% { transform: scale(1); }
+        }
+
+        .balon::after {
+            content: "";
+            position: absolute;
+            bottom: -18px;
+            left: 46px;
+            border-width: 20px 8px 0 18px;
+            border-style: solid;
+            border-color: #fff transparent transparent transparent;
+            transform: skewX(-18deg);
+        }
+
+        .balon small { display: block; font-size: 0.82rem; font-weight: 600; color: #5a6aa8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+        /* ---------- Lencana Mulai Main ---------- */
+        .lencana-main {
+            position: absolute;
+            right: 36px;
+            bottom: 112px;
+            transform: rotate(-6deg);
+            border: none;
+            background: none;
+            padding: 0;
+            filter: drop-shadow(0 8px 14px rgba(10, 20, 80, 0.35));
+            transition: transform 0.16s ease;
+        }
+
+        .lencana-main:hover { transform: rotate(-6deg) scale(1.05); }
+        .lencana-main:active { transform: rotate(-6deg) scale(0.97); }
+
+        .lencana-main .stiker {
+            position: relative;
+            padding: 18px 40px 16px;
+            border-radius: 32px;
+            background: #fff;
+            border: 5px solid var(--biru);
+            box-shadow: 0 0 0 6px #fff, 0 0 0 9px var(--merah-muda);
+            text-align: center;
+        }
+
+        /* Pita warna di belakang tulisan, seperti spidol stabilo. */
+        .lencana-main .stiker::before {
+            content: "";
+            position: absolute;
+            left: 18px;
+            right: 18px;
+            top: 34px;
+            height: 26px;
+            border-radius: 999px;
+            background: linear-gradient(90deg, #ffe46b, #7cf0ad 50%, #7fd3ff);
+            opacity: 0.85;
+        }
+
+        .lencana-main b {
+            position: relative;
+            display: block;
+            font-size: 2.6rem;
+            font-weight: 900;
+            line-height: 1.1;
+            color: var(--biru);
+            -webkit-text-stroke: 1px var(--biru-tua);
+            letter-spacing: 1px;
+        }
+
+        .lencana-main small {
+            position: relative;
+            display: block;
+            margin-top: 4px;
+            font-size: 0.9rem;
+            font-weight: 800;
+            color: var(--merah-muda);
+            letter-spacing: 1px;
+        }
+
+        .lencana-main .bintang-stiker { position: absolute; color: #9fc0ff; }
+
+        /* ---------- Bilah tab bawah ---------- */
+        .bilah-tab {
+            position: absolute;
+            left: 50px;
+            right: 50px;
+            bottom: 22px;
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            background: #fff;
+            border-radius: 18px;
+            box-shadow: 0 5px 0 var(--biru-tua), 0 10px 26px rgba(10, 20, 80, 0.3);
+            overflow: hidden;
+            border: 3px solid var(--biru);
+        }
+
+        .bilah-tab button {
+            border: none;
+            border-left: 2px solid var(--biru-muda);
+            background: #fff;
+            padding: 14px 0;
+            font-size: 1.05rem;
+            font-weight: 800;
+            color: var(--tinta);
+            transition: background 0.14s ease;
+        }
+
+        .bilah-tab button:first-child { border-left: none; }
+        .bilah-tab button:hover { background: var(--biru-muda); }
+        .bilah-tab button:active { background: #c3d4ff; }
+        .bilah-tab button.aktif { background: var(--biru); color: #fff; }
+
+        /* Sorotan keyboard memakai outline, bukan box-shadow: bayangan tiga dimensi
+           tombol-tombol di atas tidak boleh tertimpa. */
+        button:focus-visible, .pil-bar:focus-visible {
+            outline: 3px solid var(--merah-muda);
+            outline-offset: 3px;
+        }
+
+        .bilah-tab button:focus-visible { outline-offset: -6px; }
+
+        /* Di bawah lebar ini panel kiri menyempit ke 330px, dan kartu lagu harus
+           tetap memuat empat tombol di sebelah sampul. */
+        @media (max-width: 1250px) {
+            .kartu-lagu { grid-template-columns: 76px minmax(0, 1fr); }
+            .kartu-lagu .sampul { width: 76px; height: 76px; }
+            .kendali { gap: 4px; }
+            .kendali button { width: 26px; height: 26px; }
+            .kendali .putar { width: 32px; height: 32px; }
+        }
+
+        @media (max-width: 1150px) {
+            .balon { left: 46%; max-width: 280px; }
+            .pil-atas { display: none; }
+        }
+    </style>
+</head>
+
+<body>
+    <!-- ======================= Panel kiri ======================= -->
+    <aside class="panel-kiri">
+        <div class="teks-tepi" id="teks-tepi">GAP MUSIC PLAYER : HOME</div>
+
+        <div class="profil">
+            <div class="avatar"><img id="avatar" alt="" hidden></div>
+            <div class="nama">
+                <span id="nama">Tanpa nama</span>
+                <button data-aksi="openCharacter" title="Buka menu karakter" aria-label="Buka menu karakter">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg>
+                </button>
+            </div>
+        </div>
+        <svg class="bintang" style="left: 300px; top: 70px;" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="m12 3 2.6 5.6 6 .7-4.5 4.1 1.2 6L12 16.4 6.7 19.4l1.2-6-4.5-4.1 6-.7z"/></svg>
+
+        <div class="statistik tingkat">
+            <div class="judul">Level</div>
+            <div class="baris">
+                <span class="angka-besar" id="level-angka">0</span>
+                <div class="pil-bar"><i id="level-bar"></i><span id="level-teks">0%</span></div>
+            </div>
+        </div>
+
+        <div class="statistik">
+            <div class="judul">Lagu</div>
+            <div class="baris">
+                <span class="angka-besar hijau" id="lagu-urutan">0</span>
+                <div class="pil-bar hijau" id="lagu-pil" role="slider" tabindex="0" aria-label="Posisi lagu" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="lagu-bar"></i><span id="lagu-teks">0:00 / 0:00</span></div>
+            </div>
+        </div>
+
+        <section class="kartu-tab">
+            <div class="tab-label">Catatan</div>
+            <div class="catatan">
+                <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/><path d="M9 12h6M9 16h6"/></svg>
+                <p id="catatan">Tulis deskripsi profil di editor, nanti muncul di sini.</p>
+            </div>
+        </section>
+
+        <section class="kartu-lagu">
+            <span class="tag">LAGU</span>
+            <div class="sampul"><img id="sampul" alt="" hidden></div>
+            <div class="info">
+                <b id="judul-lagu">Tidak ada lagu</b>
+                <small id="artis-lagu"></small>
+                <div class="kendali">
+                    <button data-musik="prev" title="Lagu sebelumnya" aria-label="Lagu sebelumnya">
+                        <svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M5.5 5.5v13" fill="none"/><path d="M18.5 6.2v11.6L9 12z"/></svg>
+                    </button>
+                    <button data-musik="toggle" class="putar" id="tombol-putar" title="Putar atau jeda" aria-label="Putar atau jeda">
+                        <svg class="ikon-putar" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 5.8v12.4L18.6 12z"/></svg>
+                        <svg class="ikon-jeda" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5.5" y="4.5" width="4.5" height="15" rx="1.8"/><rect x="14" y="4.5" width="4.5" height="15" rx="1.8"/></svg>
+                    </button>
+                    <button data-musik="next" title="Lagu berikutnya" aria-label="Lagu berikutnya">
+                        <svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M18.5 5.5v13" fill="none"/><path d="M5.5 6.2v11.6L15 12z"/></svg>
+                    </button>
+                    <button id="tombol-antrean" aria-expanded="false" aria-controls="antrean" title="Tampilkan daftar lagu" aria-label="Tampilkan daftar lagu">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M4 12h10M4 17h6"/><circle cx="17.5" cy="16.5" r="2.4" fill="currentColor"/><path d="M19.9 16.5V6.5"/></svg>
+                    </button>
+                </div>
+            </div>
+
+            <div class="antrean" id="antrean">
+                <div class="tab-antrean" role="tablist" aria-label="Sumber daftar lagu">
+                    <button role="tab" data-tab="local" aria-selected="true">Lokal <span id="jumlah-lokal">0</span></button>
+                    <button role="tab" data-tab="online" aria-selected="false">Online <span id="jumlah-online">0</span></button>
+                </div>
+                <div class="daftar-lagu" id="daftar-lagu"></div>
+                <div class="alat-lagu">
+                    <button class="bulat-kecil" id="tombol-acak" aria-pressed="false" title="Acak urutan" aria-label="Acak urutan">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h3.5c5 0 6 10 11 10H21M3 17h3.5c1.8 0 3-1 4-2.3M13.5 9.3c1-1.3 2.2-2.3 4-2.3H21"/><path d="m18.5 4.5 2.5 2.5-2.5 2.5M18.5 14.5l2.5 2.5-2.5 2.5"/></svg>
+                    </button>
+                    <svg class="ikon-vol" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M16 9a4.5 4.5 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11" fill="none"/></svg>
+                    <input type="range" class="volume" id="volume" min="0" max="1" step="0.01" value="1" aria-label="Volume">
+                </div>
+            </div>
+        </section>
+    </aside>
+
+    <!-- ======================= Balon ucapan ======================= -->
+    <div class="balon" title="Seret untuk memindahkan, klik dua kali untuk mengembalikan">
+        <span id="sapaan">Halo!</span>
+        <small id="balon-lagu">Belum ada lagu yang diputar.</small>
+    </div>
+
+    <!-- ======================= Kanan atas ======================= -->
+    <div class="pil-atas">
+        <div class="pil">
+            <span class="ikon-pil">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M2 8.8a15 15 0 0 1 20 0"/><path d="M5.5 12.5a10 10 0 0 1 13 0"/><path d="M9 16a5 5 0 0 1 6 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></svg>
+            </span>
+            <span id="pil-ping">Offline</span>
+        </div>
+        <div class="pil">
+            <span class="ikon-pil">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>
+            </span>
+            <span id="pil-lagu">0 lagu</span>
+        </div>
+    </div>
+
+    <nav class="kolom-ikon" aria-label="Menu cepat">
+        <button class="ikon-bulat" data-aksi="openOptions" title="Pengaturan">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+            <span>Menu</span>
+        </button>
+        <button class="ikon-bulat" id="tombol-online" aria-haspopup="true" aria-expanded="false" aria-controls="pilih-online" title="Buka musik online">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/></svg>
+            <span>Online</span>
+        </button>
+        <button class="ikon-bulat" id="tombol-wallpaper" title="Ganti wallpaper">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 17-5-5-9 8"/></svg>
+            <span>Wallpaper</span>
+        </button>
+        <button class="ikon-bulat" data-aksi="quit" title="Keluar dari aplikasi">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H5v16h5"/><path d="M14 8l4 4-4 4M18 12H9"/></svg>
+            <span>Keluar</span>
+        </button>
+    </nav>
+
+    <div class="pilih-online" id="pilih-online" role="menu" aria-label="Pilih layanan musik online">
+        <div class="judul-kecil">MUSIK ONLINE</div>
+    </div>
+
+    <!-- ======================= Lencana Mulai Main ======================= -->
+    <button class="lencana-main" data-aksi="startGame" title="Mulai main">
+        <div class="stiker">
+            <svg class="bintang-stiker" style="left: -18px; top: -22px;" width="36" height="36" viewBox="0 0 24 24" fill="currentColor"><path d="m12 3 2.6 5.6 6 .7-4.5 4.1 1.2 6L12 16.4 6.7 19.4l1.2-6-4.5-4.1 6-.7z"/></svg>
+            <svg class="bintang-stiker" style="right: -16px; bottom: -14px;" width="28" height="28" viewBox="0 0 24 24" fill="currentColor"><path d="m12 3 2.6 5.6 6 .7-4.5 4.1 1.2 6L12 16.4 6.7 19.4l1.2-6-4.5-4.1 6-.7z"/></svg>
+            <b>Mulai Main</b>
+            <small>Cerita : 01</small>
+        </div>
+    </button>
+
+    <!-- ======================= Bilah tab bawah ======================= -->
+    <nav class="bilah-tab" aria-label="Navigasi utama">
+        <button class="aktif" title="Beranda">Beranda</button>
+        <button data-aksi="startGame">Cerita</button>
+        <button data-aksi="openEditor">Editor</button>
+        <button data-aksi="openCharacter">Karakter</button>
+        <button data-aksi="openOptions">Pengaturan</button>
+    </nav>
+
+    <script>
+        const jam = (detik) => {
+            const d = Math.max(0, Math.floor(Number(detik) || 0));
+            return Math.floor(d / 60) + ':' + String(d % 60).padStart(2, '0');
+        };
+
+        const isi = (id, teks) => { document.getElementById(id).textContent = teks; };
+
+        function pasangGambar(img, alamat) {
+            if (!alamat) {
+                img.hidden = true;
+                img.removeAttribute('src');
+                return;
+            }
+            if (img.getAttribute('src') === alamat) return;
+            img.hidden = true;
+            img.onload = () => { img.hidden = false; };
+            img.onerror = () => { img.hidden = true; };
+            img.src = alamat;
+        }
+
+        function sapaanWaktu() {
+            const j = new Date().getHours();
+            if (j < 11) return 'Selamat pagi';
+            if (j < 15) return 'Selamat siang';
+            if (j < 19) return 'Selamat sore';
+            return 'Selamat malam';
+        }
+
+        // Memutar ulang animasi yang sama pada elemen yang sama. Reflow dipaksa lewat
+        // offsetWidth: tanpa itu kelas dicopot dan dipasang di frame yang sama, dan
+        // browser menganggap tidak ada yang berubah.
+        function retrigger(el, cls) {
+            el.classList.remove(cls);
+            void el.offsetWidth;
+            el.classList.add(cls);
+        }
+
+        GapShell.onReady((shell) => {
+            const pasang = (nama, gambar) => {
+                if (!shell.theme.has(nama)) return;
+                gambar(shell[nama].state());
+                shell[nama].on('change', gambar);
+            };
+
+            // ---- Balon ucapan: sapaan, reaksi, dan seretan ----
+
+            const bubble = document.querySelector('.balon');
+            const REACTION_MS = 4500;
+            let namaProfil = '';
+            let reacting = false;
+            let reactTimer = null;
+
+            const gambarSapaan = () => {
+                if (reacting) return;
+                isi('sapaan', namaProfil ? `${sapaanWaktu()}, ${namaProfil}.` : `${sapaanWaktu()}!`);
+            };
+            gambarSapaan();
+
+            // Balon menanggapi apa yang barusan terjadi, lalu kembali ke sapaan.
+            const say = (teks) => {
+                reacting = true;
+                isi('sapaan', teks);
+                retrigger(bubble, 'bicara');
+                clearTimeout(reactTimer);
+                reactTimer = setTimeout(() => {
+                    reacting = false;
+                    gambarSapaan();
+                }, REACTION_MS);
+            };
+
+            // Nilai sebelumnya untuk mengenali perubahan. null berarti data pertama belum
+            // datang: pembacaan awal bukan perubahan, dan tidak boleh memancing balon bicara
+            // tiap kali tema dibuka.
+            const last = { track: null, playing: null, shuffle: null, wallpaper: null, connected: null };
+
+            // Posisi disimpan sebagai pecahan ukuran jendela, bukan piksel. Jendela bisa
+            // dibuka dengan ukuran lain di sesi berikutnya, dan piksel mentah bisa jatuh
+            // di luar layar.
+            const BUBBLE_KEY = 'balonPos';
+            let bubblePos = null;
+
+            const placeBubble = (x, y) => {
+                const maxX = Math.max(0, window.innerWidth - bubble.offsetWidth);
+                const maxY = Math.max(0, window.innerHeight - bubble.offsetHeight);
+                bubble.style.left = Math.min(maxX, Math.max(0, x)) + 'px';
+                bubble.style.top = Math.min(maxY, Math.max(0, y)) + 'px';
+            };
+
+            const saved = shell.theme.storage.get(BUBBLE_KEY);
+            if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+                bubblePos = { x: saved.x, y: saved.y };
+                placeBubble(bubblePos.x * window.innerWidth, bubblePos.y * window.innerHeight);
+            }
+
+            window.addEventListener('resize', () => {
+                if (bubblePos) placeBubble(bubblePos.x * window.innerWidth, bubblePos.y * window.innerHeight);
+            });
+
+            // Teks reaksi bisa lebih panjang dari sapaan; tanpa ini balon yang sudah
+            // dipindah ke tepi kanan akan melewati layar.
+            new ResizeObserver(() => {
+                if (bubblePos) placeBubble(bubble.offsetLeft, bubble.offsetTop);
+            }).observe(bubble);
+
+            let drag = null;
+
+            bubble.addEventListener('pointerdown', (e) => {
+                if (e.button !== 0) return;
+                drag = { x: e.clientX, y: e.clientY, left: bubble.offsetLeft, top: bubble.offsetTop, moved: false };
+                bubble.setPointerCapture(e.pointerId);
+                bubble.classList.add('menyeret');
+            });
+
+            bubble.addEventListener('pointermove', (e) => {
+                if (!drag) return;
+                drag.moved = true;
+                placeBubble(drag.left + e.clientX - drag.x, drag.top + e.clientY - drag.y);
+            });
+
+            const endDrag = () => {
+                if (!drag) return;
+                const moved = drag.moved;
+                drag = null;
+                bubble.classList.remove('menyeret');
+                // Klik tanpa geser tidak boleh mengunci balon di piksel; ia tetap
+                // mengikuti letak bawaan yang berbasis persen.
+                if (!moved) return;
+                bubblePos = { x: bubble.offsetLeft / window.innerWidth, y: bubble.offsetTop / window.innerHeight };
+                shell.theme.storage.set(BUBBLE_KEY, bubblePos);
+            };
+
+            bubble.addEventListener('pointerup', endDrag);
+            bubble.addEventListener('pointercancel', endDrag);
+
+            bubble.addEventListener('dblclick', () => {
+                bubblePos = null;
+                bubble.style.left = '';
+                bubble.style.top = '';
+                shell.theme.storage.remove(BUBBLE_KEY);
+            });
+
+            // ---- Pilihan layanan musik online ----
+
+            // Logo digambar sebaris, bukan dimuat dari berkas: halaman tema dipagari dari
+            // jaringan, dan tema ini memang tidak membawa gambar.
+            const SERVICES = [
+                {
+                    id: 'ytmusic',
+                    name: 'YouTube Music',
+                    logo: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#ff1f3d"/><circle cx="12" cy="12" r="6.4" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M10.3 9v6l5-3z" fill="#fff"/></svg>'
+                },
+                {
+                    id: 'spotify',
+                    name: 'Spotify',
+                    logo: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#1ed760"/><g fill="none" stroke="#0b1020" stroke-linecap="round"><path d="M5.8 8.9c4-1.2 8.7-.8 12.3 1.2" stroke-width="1.8"/><path d="M6.5 12.4c3.3-.9 7-.6 10 1.1" stroke-width="1.5"/><path d="M7.3 15.7c2.6-.7 5.2-.4 7.6.9" stroke-width="1.3"/></g></svg>'
+                }
+            ];
+
+            const serviceMenu = document.getElementById('pilih-online');
+            const onlineButton = document.getElementById('tombol-online');
+
+            const setServiceMenu = (open) => {
+                serviceMenu.classList.toggle('terbuka', open);
+                onlineButton.setAttribute('aria-expanded', String(open));
+            };
+
+            const buildService = (svc) => {
+                const tombol = document.createElement('button');
+                tombol.type = 'button';
+                tombol.className = 'layanan';
+                tombol.dataset.service = svc.id;
+                const logo = document.createElement('span');
+                logo.className = 'logo';
+                logo.innerHTML = svc.logo;
+                const nama = document.createElement('span');
+                nama.textContent = svc.name;
+                tombol.append(logo, nama);
+                tombol.addEventListener('click', () => {
+                    shell.musicPlayer.openOnline(svc.id);
+                    setServiceMenu(false);
+                    say(`Membuka ${svc.name}.`);
+                });
+                return tombol;
+            };
+
+            SERVICES.forEach((svc) => {
+                const tombol = buildService(svc);
+                tombol.setAttribute('role', 'menuitem');
+                serviceMenu.append(tombol);
+            });
+
+            onlineButton.addEventListener('click', () => {
+                setServiceMenu(!serviceMenu.classList.contains('terbuka'));
+            });
+
+            document.addEventListener('pointerdown', (e) => {
+                if (!serviceMenu.classList.contains('terbuka')) return;
+                if (serviceMenu.contains(e.target) || onlineButton.contains(e.target)) return;
+                setServiceMenu(false);
+            });
+
+            // Didaftarkan sebelum Escape milik antrean dan menghentikannya: satu Escape
+            // menutup satu lapisan, yang paling atas lebih dulu.
+            document.addEventListener('keydown', (e) => {
+                if (e.key !== 'Escape' || !serviceMenu.classList.contains('terbuka')) return;
+                setServiceMenu(false);
+                e.stopImmediatePropagation();
+            });
+
+            // ---- Profil ----
+
+            pasang('profile', (p) => {
+                if (!p) return;
+                namaProfil = p.name || '';
+                isi('nama', p.name || 'Tanpa nama');
+                // Teks level dari engine berbentuk "Level: 30"; yang dipakai cuma angkanya.
+                const angka = parseInt(String(p.level || '').replace(/[^\d]/g, ''), 10);
+                isi('level-angka', Number.isFinite(angka) ? String(angka) : '0');
+                const persen = Math.max(0, Math.min(100, Math.round(p.levelPercent || 0)));
+                document.getElementById('level-bar').style.width = persen + '%';
+                isi('level-teks', persen + '%');
+                if (p.description) isi('catatan', p.description);
+                pasangGambar(document.getElementById('avatar'), p.avatarUrl);
+                gambarSapaan();
+            });
+
+            // ---- Pemutar musik ----
+
+            const seekBar = document.getElementById('lagu-pil');
+            const seekFill = document.getElementById('lagu-bar');
+            const playButton = document.getElementById('tombol-putar');
+            const songInfo = document.querySelector('.kartu-lagu .info');
+            // Sesudah seek, jawaban engine baru tiba beberapa ratus mili kemudian. Selama
+            // jeda ini bilah tidak ditimpa posisi lama, kalau tidak ia melompat balik
+            // sesaat lalu maju lagi.
+            const SEEK_HOLD_MS = 900;
+            let duration = 0;
+            let currentTime = 0;
+            let scrubbing = false;
+            let holdUntil = 0;
+
+            // ---- Antrean di dalam kartu lagu ----
+
+            const card = document.querySelector('.kartu-lagu');
+            const panel = document.querySelector('.panel-kiri');
+            const queueToggle = document.getElementById('tombol-antrean');
+            const listEl = document.getElementById('daftar-lagu');
+            const volumeEl = document.getElementById('volume');
+            const shuffleButton = document.getElementById('tombol-acak');
+            const tabButtons = document.querySelectorAll('.tab-antrean [data-tab]');
+            const view = { source: 'local', index: 0, title: '', queue: [], onlineQueue: [] };
+            let queueOpen = false;
+            // null sampai antrean pertama kali dibuka; saat itu tab mengikuti sumber yang berbunyi.
+            let tab = null;
+            let renderedKey = '';
+
+            const itemsOf = (t) => (t === 'online' ? view.onlineQueue : view.queue);
+
+            // Lagu online dikenali dari judulnya: engine tidak memberi indeks untuk sumber itu.
+            const isCurrent = (t, item, i) => (t === 'online'
+                ? view.source === 'online' && !!item.title && item.title === view.title
+                : view.source === 'local' && i === view.index);
+
+            const markCurrent = () => {
+                const items = itemsOf(tab);
+                listEl.querySelectorAll('.baris-lagu').forEach((row, i) => {
+                    const sedang = isCurrent(tab, items[i], i);
+                    row.classList.toggle('sedang', sedang);
+                    if (sedang) row.setAttribute('aria-current', 'true');
+                    else row.removeAttribute('aria-current');
+                });
+            };
+
+            // Baris dibangun lewat DOM, bukan innerHTML: judul dan artis berasal dari
+            // nama berkas atau halaman musik online, jadi tidak boleh dibaca sebagai markup.
+            const buildRow = (item, i) => {
+                const row = document.createElement('button');
+                row.type = 'button';
+                row.className = 'baris-lagu';
+                row.dataset.index = String(i);
+
+                const no = document.createElement('span');
+                no.className = 'no';
+                no.textContent = String(i + 1);
+
+                const jd = document.createElement('span');
+                jd.className = 'jd';
+                const judul = document.createElement('b');
+                judul.textContent = item.title || 'Tanpa judul';
+                const artis = document.createElement('small');
+                artis.textContent = item.artist || '';
+                jd.append(judul, artis);
+
+                const eq = document.createElement('span');
+                eq.className = 'eq';
+                eq.append(document.createElement('i'), document.createElement('i'), document.createElement('i'));
+
+                row.append(no, jd, eq);
+                return row;
+            };
+
+            const buildEmpty = () => {
+                const box = document.createElement('div');
+                box.className = 'kosong';
+                const pesan = document.createElement('span');
+                pesan.textContent = tab === 'online' ? 'Daftar musik online belum terbaca.' : 'Belum ada lagu lokal.';
+                box.append(pesan);
+                if (tab === 'online') SERVICES.forEach((svc) => box.append(buildService(svc)));
+                return box;
+            };
+
+            // Daftar hanya dibangun ulang kalau isinya berubah. Keadaan datang tiap
+            // sekitar 700 ms, dan membangun ulang akan mengembalikan scroll ke atas.
+            const renderQueue = () => {
+                tabButtons.forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === tab)));
+                const items = itemsOf(tab);
+                const key = tab + '\n' + JSON.stringify(items);
+                if (key !== renderedKey) {
+                    renderedKey = key;
+                    listEl.textContent = '';
+                    if (!items.length) listEl.append(buildEmpty());
+                    else items.forEach((item, i) => listEl.append(buildRow(item, i)));
+                }
+                markCurrent();
+            };
+
+            // Digeser lewat scrollTop, bukan scrollIntoView: yang terakhir ikut menggulung
+            // leluhur yang overflow-nya hidden, dan panel kiri bisa bergeser dari tempatnya.
+            const revealCurrent = () => {
+                const row = listEl.querySelector('.sedang');
+                if (!row) return;
+                const r = row.getBoundingClientRect();
+                const l = listEl.getBoundingClientRect();
+                listEl.scrollTop += (r.top - l.top) - (l.height - r.height) / 2;
+            };
+
+            const setOpen = (open) => {
+                queueOpen = open;
+                card.classList.toggle('terbuka', open);
+                panel.classList.toggle('lagu-terbuka', open);
+                queueToggle.setAttribute('aria-expanded', String(open));
+                const label = open ? 'Sembunyikan daftar lagu' : 'Tampilkan daftar lagu';
+                queueToggle.title = label;
+                queueToggle.setAttribute('aria-label', label);
+                if (!open) return;
+                if (tab === null) tab = view.source;
+                renderQueue();
+                // Kartu masih berputar kembali ke lurus selama transisi; posisi yang
+                // diukur sebelum selesai ikut miring.
+                setTimeout(revealCurrent, 280);
+            };
+
+            const setVolumeFill = () => volumeEl.style.setProperty('--isi', (Number(volumeEl.value) * 100) + '%');
+
+            queueToggle.addEventListener('click', () => setOpen(!queueOpen));
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape' && queueOpen) setOpen(false);
+            });
+            tabButtons.forEach((t) => t.addEventListener('click', () => {
+                tab = t.dataset.tab;
+                renderQueue();
+                revealCurrent();
+            }));
+            listEl.addEventListener('click', (e) => {
+                const row = e.target.closest('.baris-lagu');
+                if (!row) return;
+                const i = Number(row.dataset.index);
+                if (tab === 'online') shell.musicPlayer.playOnlineIndex(i);
+                else shell.musicPlayer.playIndex(i);
+            });
+            shuffleButton.addEventListener('click', () => shell.musicPlayer.shuffle());
+            volumeEl.addEventListener('input', () => {
+                setVolumeFill();
+                shell.musicPlayer.setVolume(Number(volumeEl.value));
+            });
+
+            pasang('musicPlayer', (m) => {
+                if (!m) return;
+                const judul = m.title && m.title !== 'No Music' ? m.title : '';
+                isi('judul-lagu', judul || 'Tidak ada lagu');
+                isi('artis-lagu', m.artist || (m.source === 'online' ? 'musik online' : ''));
+
+                duration = m.position.duration;
+                seekBar.classList.toggle('seekable', duration > 0);
+                if (!scrubbing && performance.now() >= holdUntil) {
+                    currentTime = m.position.currentTime;
+                    isi('lagu-teks', `${jam(currentTime)} / ${jam(duration)}`);
+                    seekFill.style.width = (m.position.percent || 0) + '%';
+                    seekBar.setAttribute('aria-valuenow', String(Math.round(m.position.percent || 0)));
+                }
+
+                const jumlah = m.source === 'online' ? (m.onlineQueue || []).length : (m.queue || []).length;
+                isi('lagu-urutan', m.source === 'local' && jumlah ? String((m.index || 0) + 1) : '-');
+                isi('pil-lagu', `${(m.queue || []).length} lagu`);
+                playButton.classList.toggle('berbunyi', !!m.playing);
+                pasangGambar(document.getElementById('sampul'), m.albumArtUrl);
+                isi('balon-lagu', judul
+                    ? `${m.playing ? 'Sekarang diputar' : 'Dijeda'}: ${judul}`
+                    : 'Belum ada lagu yang diputar.');
+
+                view.source = m.source;
+                view.index = m.index || 0;
+                view.title = judul;
+                view.queue = m.queue || [];
+                view.onlineQueue = m.onlineQueue || [];
+                isi('jumlah-lokal', String(view.queue.length));
+                isi('jumlah-online', String(view.onlineQueue.length));
+                card.classList.toggle('berbunyi', !!m.playing);
+                shuffleButton.setAttribute('aria-pressed', String(!!m.shuffle));
+                // Slider yang sedang dipegang tidak boleh ditimpa nilai lama dari engine.
+                if (document.activeElement !== volumeEl) {
+                    volumeEl.value = String(m.volume);
+                    setVolumeFill();
+                }
+                if (queueOpen) renderQueue();
+
+                const track = `${judul}\n${m.artist || ''}`;
+                const trackChanged = last.track !== null && track !== last.track && !!judul;
+                const playChanged = last.playing !== null && !!m.playing !== last.playing;
+                const shuffleChanged = last.shuffle !== null && !!m.shuffle !== last.shuffle;
+                if (trackChanged) {
+                    retrigger(songInfo, 'baru');
+                    say(m.artist ? `Berikutnya dari ${m.artist}.` : 'Lagu berganti.');
+                    if (queueOpen) revealCurrent();
+                } else if (playChanged) {
+                    say(m.playing ? 'Dilanjutkan.' : 'Dijeda.');
+                } else if (shuffleChanged) {
+                    say(m.shuffle ? 'Acak dinyalakan.' : 'Acak dimatikan.');
+                }
+                if (playChanged) retrigger(playButton, 'pop');
+                last.track = track;
+                last.playing = !!m.playing;
+                last.shuffle = !!m.shuffle;
+            });
+
+            // Dijepit sedikit sebelum ujung: melompat tepat ke detik terakhir akan
+            // langsung menamatkan lagu dan pindah ke berikutnya.
+            const seekTo = (detik) => {
+                const target = Math.max(0, Math.min(duration - 0.5, detik));
+                currentTime = target;
+                holdUntil = performance.now() + SEEK_HOLD_MS;
+                shell.musicPlayer.seek(target);
+            };
+
+            const fractionAt = (e) => {
+                const r = seekBar.getBoundingClientRect();
+                return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+            };
+
+            const previewSeek = (e) => {
+                const f = fractionAt(e);
+                seekFill.style.width = (f * 100) + '%';
+                isi('lagu-teks', `${jam(f * duration)} / ${jam(duration)}`);
+            };
+
+            seekBar.addEventListener('pointerdown', (e) => {
+                if (e.button !== 0 || !(duration > 0)) return;
+                scrubbing = true;
+                seekBar.setPointerCapture(e.pointerId);
+                seekBar.classList.add('scrubbing');
+                previewSeek(e);
+            });
+
+            seekBar.addEventListener('pointermove', (e) => {
+                if (scrubbing) previewSeek(e);
+            });
+
+            seekBar.addEventListener('pointerup', (e) => {
+                if (!scrubbing) return;
+                scrubbing = false;
+                seekBar.classList.remove('scrubbing');
+                seekTo(fractionAt(e) * duration);
+            });
+
+            seekBar.addEventListener('pointercancel', () => {
+                scrubbing = false;
+                seekBar.classList.remove('scrubbing');
+            });
+
+            seekBar.addEventListener('keydown', (e) => {
+                const langkah = e.key === 'ArrowRight' ? 5 : (e.key === 'ArrowLeft' ? -5 : 0);
+                if (!langkah || !(duration > 0)) return;
+                e.preventDefault();
+                seekTo(currentTime + langkah);
+                seekFill.style.width = (currentTime / duration * 100) + '%';
+                isi('lagu-teks', `${jam(currentTime)} / ${jam(duration)}`);
+            });
+
+            // ---- Wallpaper dan koneksi ----
+
+            pasang('wallpaper', (w) => {
+                if (!w || !w.name) return;
+                if (last.wallpaper !== null && w.name !== last.wallpaper) say(`Wallpaper: ${w.name}.`);
+                last.wallpaper = w.name;
+            });
+
+            pasang('ping', (p) => {
+                if (!p) return;
+                isi('pil-ping', p.connected ? `${p.latencyMs} ms` : 'Offline');
+                if (last.connected !== null && !!p.connected !== last.connected) {
+                    say(p.connected ? 'Koneksi tersambung.' : 'Koneksi terputus.');
+                }
+                last.connected = !!p.connected;
+            });
+
+            document.querySelectorAll('[data-musik]').forEach((tombol) => {
+                tombol.addEventListener('click', () => shell.musicPlayer[tombol.dataset.musik]());
+            });
+
+            const wallpaperButton = document.getElementById('tombol-wallpaper');
+            wallpaperButton.addEventListener('click', () => {
+                shell.wallpaper.next();
+                retrigger(wallpaperButton, 'pop');
+            });
+        });
+
+        document.querySelectorAll('[data-aksi]').forEach((el) => {
+            el.addEventListener('click', () => GapShell.nav[el.dataset.aksi]());
+        });
+    </script>
+</body>
+
+</html>

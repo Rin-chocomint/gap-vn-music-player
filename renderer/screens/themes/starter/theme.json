@@ -1,0 +1,12 @@
+{
+    "id": "starter",
+    "name": "Starter",
+    "version": "1.0.0",
+    "author": "",
+    "engineApi": 1,
+    "tier": "shell",
+    "entry": "shell.html",
+    "capabilities": {
+        "nav": "custom"
+    }
+}

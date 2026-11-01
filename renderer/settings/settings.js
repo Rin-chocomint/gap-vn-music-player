@@ -23,22 +23,11 @@ function applyWallpaperStyles() {
     }
 }
 
-// Menerapkan tema/skin GUI ke #main-menu secara live.
-// 'default' (atau kosong) = tanpa kelas tema; id lain -> kelas .theme-<id>.
-// CSS tema di renderer/screens/themes/<id>.css. Dipanggil saat boot (load-settings)
-// dan saat dropdown #gui-theme-select berubah.
-function applyGuiTheme(id) {
-    const mainMenu = document.getElementById('main-menu');
-    if (!mainMenu) return;
-    // Buang kelas theme-* yang ada, lalu pasang yang baru (kecuali 'default').
-    mainMenu.className = mainMenu.className
-        .split(/\s+/)
-        .filter(cls => cls && !cls.startsWith('theme-'))
-        .join(' ');
-    if (id && id !== 'default') {
-        mainMenu.classList.add('theme-' + id);
-    }
-}
+// applyGuiTheme() kini tinggal di renderer/screens/themes/theme-surface.js.
+// Tema tidak lagi selalu berupa kelas CSS di #main-menu: tema tingkat shell
+// membawa halamannya sendiri di permukaan terisolasi, jadi penerapannya harus
+// satu tempat dengan yang mengurus permukaan itu. Nama fungsinya sengaja tidak
+// berubah supaya pemanggil di berkas ini tidak ikut disentuh.
 
 // Fungsi menerapkan volume global ke semua elemen audio/video
 function applyGlobalVolume(volume) {
@@ -61,6 +50,21 @@ function applyGlobalVolume(volume) {
         }
     }
     console.log(`Renderer menerapkan volume global: ${volume}`);
+}
+
+// getWebContentsId() bukan pemeriksaan "sudah siap": sebelum webview terpasang
+// dan dom-ready, ia MELEMPAR, bukan mengembalikan nilai kosong. Di boot itu
+// terjadi tiap kali (webview YouTube Music belum dimuat), dan karena letaknya
+// di dalam .then() load-settings, sisa handler sesudahnya ikut terlewat.
+// Webview yang belum siap tidak rugi apa-apa: dom-ready di online-webview.js
+// mengirim paket setelan lengkap sendiri.
+function isWebviewAttached(webview) {
+    if (!webview || typeof webview.getWebContentsId !== 'function') return false;
+    try {
+        return !!webview.getWebContentsId();
+    } catch (e) {
+        return false;
+    }
 }
 
 //------------------- ( inisialisasi & load saat DOM ready ) -------------------------//
@@ -245,7 +249,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         // Kirim LANGSUNG ke Webview (Agar efeknya instan tanpa reload)
         const webview = document.getElementById('external-webview');
-        if (webview && webview.getWebContentsId()) {
+        if (isWebviewAttached(webview)) {
             console.log('[Settings] Mengirim update AdSkipper Realtime ke Webview...');
             webview.send('setting-update', {
                 adSkipperEnabled: isSkipperEnabled,
@@ -1263,19 +1267,26 @@ ipcRenderer.invoke("load-settings").then((settings) => {
         if (optionsPaneFollowMusicCheckbox) optionsPaneFollowMusicCheckbox.checked = settings.followMusic;
     }
 
+    // applyWallpaperStyles() di bawah membaca sessionStorage, bukan slider.
+    // sessionStorage kosong tiap aplikasi dibuka, jadi tanpa diisi di sini
+    // slider menunjukkan nilai tersimpan sementara wallpaper memakai bawaan.
     if (settings.darkness !== undefined) {
+        sessionStorage.setItem("savedDarkness", settings.darkness);
         if (darknessSliderHidden) darknessSliderHidden.value = settings.darkness;
         if (optionsPaneDarknessSlider) optionsPaneDarknessSlider.value = settings.darkness;
     }
     if (settings.wallpaperBlur !== undefined) {
+        sessionStorage.setItem("savedBlur", settings.wallpaperBlur);
         if (blurSliderHidden) blurSliderHidden.value = settings.wallpaperBlur;
         if (optionsPaneBlurSlider) optionsPaneBlurSlider.value = settings.wallpaperBlur;
     }
     if (settings.wallpaperGrayscale !== undefined) {
+        sessionStorage.setItem("savedGrayscale", settings.wallpaperGrayscale);
         if (grayscaleSliderHidden) grayscaleSliderHidden.value = settings.wallpaperGrayscale;
         if (optionsPaneGrayscaleSlider) optionsPaneGrayscaleSlider.value = settings.wallpaperGrayscale;
     }
     if (settings.wallpaperZoom !== undefined) {
+        sessionStorage.setItem("savedZoom", settings.wallpaperZoom);
         if (zoomSliderHidden) zoomSliderHidden.value = settings.wallpaperZoom;
         if (optionsPaneZoomSlider) optionsPaneZoomSlider.value = settings.wallpaperZoom;
     }
@@ -1396,7 +1407,7 @@ ipcRenderer.invoke("load-settings").then((settings) => {
 
     // webview menerima config AdSkipper yang sudah di-load (anti race dengan dom-ready)
     const webview = document.getElementById('external-webview');
-    if (webview && webview.getWebContentsId()) {
+    if (isWebviewAttached(webview)) {
         webview.send('setting-update', {
             adSkipperEnabled: settings.adSkipperEnabled === true,
             autoMuteAds: settings.autoMuteAds === true,

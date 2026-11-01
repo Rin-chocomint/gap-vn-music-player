@@ -1,0 +1,92 @@
+/* =====================================================================
+   Permukaan tema GUI tingkat "shell"
+
+   Bentuknya dua lapis, dan itu bukan hiasan. Tag <webview> TIDAK menurunkan
+   tinggi dari persen maupun satuan viewport ke halaman di dalamnya: elemennya
+   ikut membesar, tapi halaman tamunya tetap terjebak di tinggi bawaan 150px,
+   sehingga sisa layar jadi hitam. Yang benar-benar diturunkan cuma ukuran
+   piksel eksplisit atau hasil flex. Karena itu ukurannya dipegang bingkai
+   fixed di bawah ini, dan webview-nya sekadar flex:1 di dalamnya.
+
+   Angka z-index juga bukan asal besar. Ia harus:
+   - di ATAS seluruh isi #main-menu, termasuk #music-control yang sudah
+     memakai 10002 di player.css,
+   - di BAWAH options modal (999999) dan popup quit (1000000), supaya
+     lapisan aplikasi tetap bisa naik menutupi tema.
+   Mengubah salah satu angka itu tanpa mengubah yang ini akan membuat
+   tema menutupi tempat pengguna mengganti tema.
+   ===================================================================== */
+#gui-theme-surface {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    z-index: 900000;
+    background-color: #000;
+}
+
+#gui-theme-surface > webview {
+    flex: 1 1 auto;
+    border: none;
+}
+
+/* ---------------------------------------------------------------------
+   Panel milik aplikasi yang harus naik DI ATAS permukaan tema.
+
+   Webview musik online dan pemutar aplikasi hidup di dalam #main-menu
+   dengan z-index 9999 dan 10002, jauh di bawah permukaan tema. Tanpa
+   aturan di bawah, membuka musik online saat tema aktif berarti
+   jendelanya termuat tapi tidak pernah terlihat, dan satu-satunya jalan
+   adalah kembali ke tema Default dulu.
+
+   Webview online selalu diangkat karena ia memang hanya ada di layar
+   saat sengaja dibuka (kalau tertutup, `.hidden` membuatnya display
+   none). Pemutar aplikasi sebaliknya selalu ada di DOM, jadi ia baru
+   diangkat saat tema memintanya lewat openPlayer().
+   --------------------------------------------------------------------- */
+body.gui-theme-aktif #external-browser-container {
+    z-index: 900001;
+}
+
+body.gui-theme-pemutar-diangkat #music-control {
+    z-index: 900001;
+}
+
+/* z-index di atas tidak berarti apa-apa selama #main-menu punya stacking
+   context sendiri, dan ia hampir selalu punya: title.js, shortcuts.js,
+   sync-scene.js, dan layar editor memasang `animation: fadeIn ... forwards`
+   sebagai inline style. Animasi opacity yang ditahan `forwards` tetap membuat
+   stacking context walau opacity akhirnya 1, sehingga #music-control
+   terkurung di bawah permukaan tema berapa pun z-index-nya. Tombol "buka
+   pemutar" di tema lalu tampak tidak bekerja sama sekali.
+   !important wajib karena lawannya inline style. Selama pemutar diangkat,
+   #main-menu memang tertutup tema, jadi kehilangan fade-nya tidak terlihat. */
+body.gui-theme-pemutar-diangkat #main-menu {
+    animation: none !important;
+}
+
+/* Efek samping aturan di atas: tanpa stacking context milik #main-menu,
+   #background-section (z-index -1 di main-menu.css) jatuh ke lapisan negatif
+   halaman, di bawah latar hitam .screen milik #main-menu. Wallpaper lalu
+   hitam selama pemutar diangkat, dan itu terlihat di tema wallpaper builtin.
+   z-index 0 melukisnya sesudah latar menu, tetap sebelum isi menu lainnya. */
+body.gui-theme-pemutar-diangkat #background-section {
+    z-index: 0;
+}
+
+/* ---------------------------------------------------------------------
+   Wallpaper "builtin": permukaan tema tembus pandang supaya wallpaper
+   aplikasi terlihat di belakang tema. Yang boleh tembus hanya wallpaper
+   itu. Tanpa aturan ini profil, menu, dan pemutar Default ikut terlihat
+   bertumpuk dengan tema, dan tidak bisa diklik pula karena klik jatuh ke
+   tema. visibility, bukan display: elemennya tetap hidup karena perintah
+   tema masih bekerja lewat mereka.
+   --------------------------------------------------------------------- */
+body.gui-theme-tembus #main-menu > :not(#background-section) {
+    visibility: hidden;
+}
+
+/* `#main-menu >` di sini bukan hiasan: :not(#background-section) di atas
+   membawa bobot sebuah id, jadi tanpa id kedua aturan ini kalah. */
+body.gui-theme-tembus.gui-theme-pemutar-diangkat #main-menu > #music-control {
+    visibility: visible;
+}

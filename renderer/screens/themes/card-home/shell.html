@@ -1,0 +1,1161 @@
+<!DOCTYPE html>
+<html lang="id">
+
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:;">
+    <title>Beranda Kartu</title>
+
+    <!--
+        ====================================================================
+        TEMA SHELL - BERANDA KARTU
+        ====================================================================
+        Tema etalase. Gunanya menunjukkan bahwa tampilan aplikasi tidak
+        terikat pada daftar menu vertikal gelap: di sini menu utama berbentuk
+        bilah ikon tipis di tepi kiri, bilah judul di atas, dan kolom kartu
+        bersudut bulat di badan layar dengan warna terang.
+
+        Tiga tampilan, semuanya digambar tema ini sendiri:
+        - Beranda: kartu sambutan, pintasan, dan ringkasan status.
+        - Musik: pemutar dan daftar lagu (lokal dan online) lewat musicPlayer.
+        - Pengaturan: seluruh setelan engine lewat kapabilitas options.
+        Modal Pengaturan aplikasi tetap bisa dibuka dari halaman Pengaturan
+        tema; itu jalan pulang kalau tema ini bermasalah.
+
+        Tidak ada satu berkas gambar pun di folder tema ini. Semua bentuk
+        digambar dengan CSS dan SVG sebaris, supaya tema tetap ringan di paket
+        rilis dan tetap jalan tanpa aset tambahan.
+
+        Yang datanya BELUM ada sumbernya di engine versi ini ditandai lencana
+        "contoh". Penandanya mengikuti GapShell.theme.has(<nama kapabilitas>).
+
+        Ctrl+Alt+T memaksa kembali ke tema Default. Menyimpan berkas di folder
+        tema ini memuat ulang tampilannya tanpa menutup aplikasi.
+    -->
+
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        :root {
+            --tinta: #2b2f45;
+            --tinta-lembut: #737a99;
+            --kartu: #ffffff;
+            --garis: #e6e8f5;
+            --aksen: #6c63ff;
+            --aksen-lembut: #eceaff;
+            --hangat: #ff7a9c;
+            --radius: 18px;
+        }
+
+        html, body { height: 100%; }
+
+        body {
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            color: var(--tinta);
+            background:
+                radial-gradient(900px 500px at 12% -5%, #e9e6ff 0%, transparent 60%),
+                radial-gradient(700px 500px at 95% 110%, #ffe8ef 0%, transparent 55%),
+                #f5f6fc;
+            overflow: hidden;
+            user-select: none;
+            display: grid;
+            grid-template-columns: 72px 1fr;
+        }
+
+        button { font: inherit; color: inherit; }
+
+        /* ---------- Bilah ikon kiri ---------- */
+        .rel {
+            background: var(--kartu);
+            border-right: 1px solid var(--garis);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 10px;
+            padding: 18px 0;
+        }
+
+        .rel-tombol {
+            width: 44px;
+            height: 44px;
+            border: none;
+            border-radius: 14px;
+            background: transparent;
+            color: var(--tinta-lembut);
+            display: grid;
+            place-items: center;
+            cursor: pointer;
+            transition: background 0.16s ease, color 0.16s ease, transform 0.16s ease;
+        }
+
+        .rel-tombol:hover { background: var(--aksen-lembut); color: var(--aksen); transform: translateY(-2px); }
+        .rel-tombol.aktif { background: var(--aksen); color: #fff; }
+        .rel-pengisi { flex: 1; }
+
+        /* ---------- Isi ---------- */
+        .isi {
+            display: grid;
+            grid-template-rows: auto 1fr auto;
+            min-width: 0;
+            min-height: 0;
+        }
+
+        .bilah-judul {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            padding: 20px 28px 8px;
+        }
+
+        .bilah-judul h1 { font-size: 1.25rem; font-weight: 700; letter-spacing: 0.2px; }
+        .bilah-judul .pisah { color: var(--garis); }
+        .bilah-judul .jejak { color: var(--tinta-lembut); font-size: 0.9rem; }
+        .bilah-judul .kanan { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+
+        .cip {
+            font-size: 0.75rem;
+            color: var(--tinta-lembut);
+            background: var(--kartu);
+            border: 1px solid var(--garis);
+            border-radius: 999px;
+            padding: 6px 12px;
+        }
+
+        /* Satu tampilan aktif pada satu waktu; body[data-lihat] yang memilih. */
+        .tampilan { display: none; min-height: 0; }
+        body[data-lihat="beranda"] #lihat-beranda,
+        body[data-lihat="musik"] #lihat-musik,
+        body[data-lihat="pengaturan"] #lihat-pengaturan { display: grid; }
+
+        .papan {
+            grid-template-columns: minmax(0, 1.7fr) minmax(260px, 0.9fr);
+            gap: 18px;
+            padding: 12px 28px 24px;
+            overflow: hidden;
+        }
+
+        .kolom { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+        .kartu {
+            background: var(--kartu);
+            border: 1px solid var(--garis);
+            border-radius: var(--radius);
+            box-shadow: 0 10px 24px rgba(59, 64, 110, 0.06);
+        }
+
+        /* ---------- Kartu sambutan ---------- */
+        .sambutan {
+            position: relative;
+            overflow: hidden;
+            padding: 26px 28px;
+            background: linear-gradient(120deg, #6c63ff 0%, #8f7bff 45%, #ff9ab5 120%);
+            color: #fff;
+            border: none;
+        }
+
+        .sambutan h2 { font-size: 1.9rem; line-height: 1.2; margin-bottom: 8px; }
+        .sambutan p { opacity: 0.9; max-width: 46ch; font-size: 0.95rem; }
+
+        /* Lingkaran hias. Ditahan di belakang teks dengan z-index supaya teks
+           tetap terbaca kalau kartunya dipersempit. */
+        .sambutan::after {
+            content: "";
+            position: absolute;
+            right: -60px;
+            top: -70px;
+            width: 260px;
+            height: 260px;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.16);
+        }
+
+        .sambutan > * { position: relative; z-index: 1; }
+
+        .tombol-utama {
+            margin-top: 18px;
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            padding: 12px 24px;
+            border: none;
+            border-radius: 999px;
+            background: #fff;
+            color: #4b45c6;
+            font-size: 0.98rem;
+            font-weight: 700;
+            cursor: pointer;
+            box-shadow: 0 6px 16px rgba(30, 24, 90, 0.18);
+            transition: transform 0.16s ease;
+        }
+
+        .tombol-utama:hover { transform: translateY(-2px); }
+
+        /* ---------- Kartu pintasan ---------- */
+        .judul-bagian {
+            display: flex;
+            align-items: baseline;
+            gap: 10px;
+            padding: 0 4px;
+        }
+
+        .judul-bagian h3 { font-size: 1rem; }
+        .judul-bagian span { color: var(--tinta-lembut); font-size: 0.82rem; }
+
+        .baris-pintasan {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+            gap: 14px;
+        }
+
+        .pintasan {
+            padding: 16px;
+            text-align: left;
+            cursor: pointer;
+            transition: transform 0.16s ease, border-color 0.16s ease;
+        }
+
+        .pintasan:hover { transform: translateY(-3px); border-color: #c9c4ff; }
+        .pintasan .ikon { color: var(--aksen); margin-bottom: 10px; display: block; }
+        .pintasan b { display: block; font-size: 0.95rem; margin-bottom: 4px; }
+        .pintasan small { color: var(--tinta-lembut); line-height: 1.45; }
+
+        /* ---------- Kolom kanan ---------- */
+        .panel { padding: 16px 18px; }
+        .panel h4 { font-size: 0.9rem; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
+
+        .lencana {
+            font-size: 0.65rem;
+            font-weight: 700;
+            letter-spacing: 0.4px;
+            text-transform: uppercase;
+            color: #9a6b00;
+            background: #fff3d4;
+            border-radius: 999px;
+            padding: 3px 8px;
+        }
+
+        .baris-data {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 9px 0;
+            border-top: 1px solid var(--garis);
+            font-size: 0.85rem;
+        }
+
+        .baris-data:first-of-type { border-top: none; }
+        .baris-data span:last-child { color: var(--tinta-lembut); }
+
+        .sampul {
+            display: flex;
+            gap: 12px;
+            align-items: center;
+            margin-bottom: 12px;
+            min-width: 0;
+        }
+
+        .sampul .kotak {
+            width: 52px;
+            height: 52px;
+            border-radius: 12px;
+            background: linear-gradient(135deg, #cfd0ff, #ffd6e2);
+            flex: none;
+            overflow: hidden;
+        }
+
+        /* Gambar sampul baru ditampilkan setelah benar-benar termuat. Sampul
+           kosong atau gagal dimuat (path sampul lokal belum bisa dibuka dari
+           halaman tema) jadi gradien bingkai, bukan ikon gambar rusak. */
+        .kotak img, .sampul-besar img { display: block; width: 100%; height: 100%; object-fit: cover; }
+        .kotak img[hidden], .sampul-besar img[hidden] { display: none; }
+
+        .sampul > div { min-width: 0; }
+        .sampul b { display: block; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .sampul small { color: var(--tinta-lembut); }
+
+        .jalur {
+            height: 6px;
+            border-radius: 999px;
+            background: var(--garis);
+            overflow: hidden;
+        }
+
+        .jalur i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--aksen), var(--hangat)); }
+
+        .tautan {
+            border: none;
+            background: none;
+            padding: 0 0 0 6px;
+            color: var(--aksen);
+            font-size: 0.8rem;
+            cursor: pointer;
+            text-decoration: underline;
+        }
+
+
+        .kendali-lagu { display: inline-flex; gap: 4px; }
+
+        .kendali-lagu button {
+            width: 28px;
+            height: 28px;
+            border: 1px solid var(--garis);
+            border-radius: 9px;
+            background: var(--kartu);
+            color: var(--tinta);
+            font-size: 0.8rem;
+            line-height: 1;
+            cursor: pointer;
+            padding: 0;
+        }
+
+        .kendali-lagu button:hover { background: var(--aksen-lembut); color: var(--aksen); }
+
+        /* ---------- Tampilan Musik ---------- */
+        .musik {
+            grid-template-columns: minmax(300px, 0.9fr) minmax(0, 1.3fr);
+            gap: 18px;
+            padding: 12px 28px 24px;
+        }
+
+        .pemutar {
+            padding: 24px;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            min-height: 0;
+        }
+
+        .pemutar .sampul-besar {
+            width: 100%;
+            aspect-ratio: 1;
+            max-height: 42vh;
+            border-radius: 16px;
+            overflow: hidden;
+            background: linear-gradient(135deg, #cfd0ff, #ffd6e2);
+            align-self: center;
+        }
+
+        .pemutar h2 { font-size: 1.25rem; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .pemutar .artis { color: var(--tinta-lembut); font-size: 0.9rem; margin-top: 2px; }
+
+        /* Bar posisi bisa diklik untuk seek. Area kliknya lebih tebal dari
+           garis yang terlihat supaya tidak perlu membidik 6 piksel. */
+        .bar-seek { padding: 8px 0; cursor: pointer; }
+        .bar-seek .jalur { height: 8px; }
+        .waktu { display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--tinta-lembut); }
+
+        .kendali-besar { display: flex; align-items: center; justify-content: center; gap: 12px; }
+
+        .kendali-besar button {
+            width: 44px;
+            height: 44px;
+            border-radius: 50%;
+            border: 1px solid var(--garis);
+            background: var(--kartu);
+            cursor: pointer;
+            font-size: 1rem;
+            transition: background 0.16s ease, color 0.16s ease;
+        }
+
+        .kendali-besar button:hover { background: var(--aksen-lembut); color: var(--aksen); }
+        .kendali-besar .putar { width: 58px; height: 58px; background: var(--aksen); color: #fff; border: none; font-size: 1.2rem; }
+        .kendali-besar .putar:hover { background: #5a51ef; color: #fff; }
+
+        .volume { display: flex; align-items: center; gap: 10px; font-size: 0.8rem; color: var(--tinta-lembut); }
+        .volume input { flex: 1; accent-color: var(--aksen); }
+
+        .daftar {
+            padding: 18px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            min-height: 0;
+        }
+
+        .tab { display: inline-flex; gap: 6px; background: #f2f3fb; padding: 4px; border-radius: 999px; align-self: flex-start; }
+
+        .tab button {
+            border: none;
+            background: transparent;
+            border-radius: 999px;
+            padding: 7px 16px;
+            cursor: pointer;
+            color: var(--tinta-lembut);
+            font-size: 0.85rem;
+        }
+
+        .tab button.aktif { background: var(--kartu); color: var(--aksen); box-shadow: 0 2px 8px rgba(59, 64, 110, 0.12); }
+
+        .lagu-lagu { list-style: none; overflow-y: auto; min-height: 0; flex: 1; }
+
+        .lagu-lagu li {
+            display: grid;
+            grid-template-columns: 32px minmax(0, 1fr);
+            gap: 10px;
+            align-items: center;
+            padding: 10px 12px;
+            border-radius: 12px;
+            cursor: pointer;
+        }
+
+        .lagu-lagu li:hover { background: #f5f4ff; }
+        .lagu-lagu li.sekarang { background: var(--aksen-lembut); color: #4b45c6; }
+        .lagu-lagu li .no { color: var(--tinta-lembut); font-size: 0.8rem; text-align: right; }
+        .lagu-lagu li.sekarang .no { color: var(--aksen); }
+        .lagu-lagu li b { display: block; font-size: 0.9rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .lagu-lagu li small { color: var(--tinta-lembut); font-size: 0.78rem; }
+
+        .kosong { color: var(--tinta-lembut); font-size: 0.88rem; line-height: 1.6; padding: 24px 8px; text-align: center; }
+
+        .tombol-garis {
+            border: 1px solid #c9c4ff;
+            background: var(--kartu);
+            color: var(--aksen);
+            border-radius: 999px;
+            padding: 8px 16px;
+            cursor: pointer;
+            font-size: 0.85rem;
+        }
+
+        .tombol-garis:hover { background: var(--aksen-lembut); }
+
+        /* ---------- Tampilan Pengaturan ---------- */
+        .pengaturan {
+            grid-template-columns: 220px minmax(0, 1fr);
+            grid-template-rows: minmax(0, 1fr) auto;
+            gap: 18px;
+            padding: 12px 28px 24px;
+        }
+
+        .kelompok { padding: 10px; display: flex; flex-direction: column; gap: 4px; align-self: start; }
+
+        .kelompok button {
+            border: none;
+            background: transparent;
+            text-align: left;
+            padding: 10px 14px;
+            border-radius: 12px;
+            cursor: pointer;
+            color: var(--tinta-lembut);
+            font-size: 0.9rem;
+        }
+
+        .kelompok button:hover { background: #f5f4ff; color: var(--tinta); }
+        .kelompok button.aktif { background: var(--aksen-lembut); color: #4b45c6; font-weight: 600; }
+
+        .setelan { padding: 8px 22px; overflow-y: auto; min-height: 0; }
+
+        .setelan-baris {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            gap: 6px 18px;
+            align-items: center;
+            padding: 16px 0;
+            border-top: 1px solid var(--garis);
+        }
+
+        .setelan-baris:first-child { border-top: none; }
+        .setelan-baris b { font-size: 0.92rem; font-weight: 600; }
+        .setelan-baris p { grid-column: 1 / -1; color: var(--tinta-lembut); font-size: 0.8rem; line-height: 1.5; max-width: 70ch; }
+        .setelan-baris.mati { opacity: 0.5; }
+
+        .saklar { position: relative; width: 44px; height: 26px; flex: none; }
+        .saklar input { position: absolute; inset: 0; opacity: 0; cursor: pointer; margin: 0; }
+        .saklar span { position: absolute; inset: 0; border-radius: 999px; background: #d9dcef; transition: background 0.16s ease; pointer-events: none; }
+        .saklar span::after {
+            content: "";
+            position: absolute;
+            top: 3px;
+            left: 3px;
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background: #fff;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+            transition: transform 0.16s ease;
+        }
+        .saklar input:checked + span { background: var(--aksen); }
+        .saklar input:checked + span::after { transform: translateX(18px); }
+
+        .setelan select, .setelan input[type="number"] {
+            border: 1px solid #d9dcef;
+            border-radius: 10px;
+            padding: 7px 10px;
+            background: #fff;
+            color: var(--tinta);
+            font: inherit;
+            font-size: 0.85rem;
+            max-width: 260px;
+        }
+
+        .setelan input[type="number"] { width: 90px; }
+        .geser { display: flex; align-items: center; gap: 10px; }
+        .geser input { width: 200px; accent-color: var(--aksen); }
+        .geser output { min-width: 3ch; font-size: 0.85rem; color: var(--tinta-lembut); text-align: right; }
+
+        .kaki-pengaturan {
+            grid-column: 1 / -1;
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            padding: 12px 18px;
+            font-size: 0.82rem;
+            color: var(--tinta-lembut);
+        }
+
+        .kaki-pengaturan .tertunda { color: #c25a00; font-weight: 600; }
+        .kaki-pengaturan .kanan { margin-left: auto; display: flex; gap: 10px; align-items: center; }
+
+        .tombol-isi {
+            border: none;
+            background: var(--aksen);
+            color: #fff;
+            border-radius: 999px;
+            padding: 9px 22px;
+            cursor: pointer;
+            font-weight: 600;
+        }
+
+        .tombol-isi:hover { background: #5a51ef; }
+
+        .kaki {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 0 28px 18px;
+            color: var(--tinta-lembut);
+            font-size: 0.78rem;
+        }
+
+        .kaki button {
+            margin-left: auto;
+            border: 1px solid var(--garis);
+            background: var(--kartu);
+            color: var(--tinta-lembut);
+            border-radius: 999px;
+            padding: 8px 18px;
+            cursor: pointer;
+        }
+
+        .kaki button:hover { color: #d2405f; border-color: #ffd0da; }
+
+        /* Jendela sempit: kolom kanan turun ke bawah, bukan terpotong. */
+        @media (max-width: 1080px) {
+            .papan, .musik { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+            .pengaturan { grid-template-columns: minmax(0, 1fr); }
+            .kelompok { flex-direction: row; flex-wrap: wrap; }
+        }
+    </style>
+</head>
+
+<body data-lihat="beranda">
+    <nav class="rel" aria-label="Navigasi utama">
+        <button class="rel-tombol" data-lihat="beranda" title="Beranda" aria-label="Beranda">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>
+        </button>
+        <button class="rel-tombol" data-lihat="musik" title="Musik" aria-label="Musik">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>
+        </button>
+        <button class="rel-tombol" data-aksi="startGame" title="Mulai main" aria-label="Mulai main">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.5v13l11-6.5z"/></svg>
+        </button>
+        <button class="rel-tombol" data-aksi="openEditor" title="Game Editor" aria-label="Game Editor">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16"/><path d="m14.5 5.5 4 4L9 19l-5 1 1-5z"/></svg>
+        </button>
+        <button class="rel-tombol" data-aksi="openCharacter" title="Karakter" aria-label="Karakter">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.6"/><path d="M4.8 20c.8-3.8 3.7-5.8 7.2-5.8s6.4 2 7.2 5.8"/></svg>
+        </button>
+        <button class="rel-tombol" data-lihat="pengaturan" title="Pengaturan" aria-label="Pengaturan">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></svg>
+        </button>
+        <div class="rel-pengisi"></div>
+        <button class="rel-tombol" data-aksi="goTitle" title="Layar judul" aria-label="Layar judul">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 6 8 12l6 6"/></svg>
+        </button>
+    </nav>
+
+    <div class="isi">
+        <header class="bilah-judul">
+            <h1 id="nama-tema">Beranda Kartu</h1>
+            <span class="pisah">/</span>
+            <span class="jejak" id="jejak">Menu utama</span>
+            <div class="kanan">
+                <span class="cip" id="cip-kapabilitas">memeriksa kapabilitas...</span>
+                <span class="cip" id="cip-kunjungan">kunjungan ke-1</span>
+            </div>
+        </header>
+
+        <!-- ======================= Beranda ======================= -->
+        <main class="tampilan papan" id="lihat-beranda">
+            <section class="kolom">
+                <article class="kartu sambutan">
+                    <h2>Selamat datang kembali.</h2>
+                    <p>Tata letak ini digambar sepenuhnya oleh tema. Aplikasi hanya menyediakan perintahnya, bentuk dan warnanya milik berkas tema.</p>
+                    <button class="tombol-utama" data-aksi="startGame">
+                        Mulai Main
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h13"/><path d="m13 6 6 6-6 6"/></svg>
+                    </button>
+                </article>
+
+                <div class="judul-bagian">
+                    <h3>Pintasan</h3>
+                    <span>membuka layar aplikasi dan halaman tema</span>
+                </div>
+
+                <div class="baris-pintasan">
+                    <button class="kartu pintasan" data-aksi="openEditor">
+                        <span class="ikon">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16"/><path d="m14.5 5.5 4 4L9 19l-5 1 1-5z"/></svg>
+                        </span>
+                        <b>Game Editor</b>
+                        <small>Susun teks layar pembuka, profil, dan karakter.</small>
+                    </button>
+
+                    <button class="kartu pintasan" data-aksi="openCharacter">
+                        <span class="ikon">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.6"/><path d="M4.8 20c.8-3.8 3.7-5.8 7.2-5.8s6.4 2 7.2 5.8"/></svg>
+                        </span>
+                        <b>Karakter</b>
+                        <small>Lihat dan atur koleksi karakter.</small>
+                    </button>
+
+                    <button class="kartu pintasan" data-lihat="pengaturan">
+                        <span class="ikon">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></svg>
+                        </span>
+                        <b>Pengaturan</b>
+                        <small>Tampilan, musik, wallpaper, dan pembaruan.</small>
+                    </button>
+                </div>
+            </section>
+
+            <aside class="kolom">
+                <section class="kartu panel">
+                    <h4>Sedang diputar <span class="lencana" data-butuh="musicPlayer">contoh</span></h4>
+                    <div class="sampul">
+                        <span class="kotak"><img id="lagu-sampul" alt="" hidden></span>
+                        <div>
+                            <b id="lagu-judul">Belum ada sumber data</b>
+                            <small id="lagu-artis"></small>
+                        </div>
+                    </div>
+                    <div class="jalur"><i id="lagu-posisi"></i></div>
+                    <div class="baris-data" style="border-top: none; padding-bottom: 0;">
+                        <span id="lagu-waktu">0:00 / 0:00</span>
+                        <span class="kendali-lagu">
+                            <button data-musik="prev" title="Lagu sebelumnya">&#9198;</button>
+                            <button data-musik="toggle" class="tombol-putar" title="Putar atau jeda">&#9205;</button>
+                            <button data-musik="next" title="Lagu berikutnya">&#9197;</button>
+                            <button data-lihat="musik" title="Buka pemutar dan daftar lagu">&#9776;</button>
+                        </span>
+                    </div>
+                </section>
+
+                <section class="kartu panel">
+                    <h4>Status <span class="lencana" data-butuh="system">contoh</span></h4>
+                    <div class="baris-data"><span>Koneksi</span><span id="status-ping">belum tersedia</span></div>
+                    <div class="baris-data"><span>Versi</span><span id="status-versi">belum tersedia</span></div>
+                    <div class="baris-data">
+                        <span>Pembaruan</span>
+                        <span><span id="status-update">belum dicek</span> <button class="tautan" id="tombol-cek-update">cek</button></span>
+                    </div>
+                    <div class="baris-data">
+                        <span>Wallpaper</span>
+                        <span><span id="status-wallpaper">belum tersedia</span> <button class="tautan" id="tombol-ganti-wallpaper">ganti</button></span>
+                    </div>
+                </section>
+
+                <section class="kartu panel">
+                    <h4>Profil <span class="lencana" data-butuh="profile">contoh</span></h4>
+                    <div class="sampul">
+                        <span class="kotak"><img id="profil-avatar" alt="" hidden></span>
+                        <div>
+                            <b id="profil-nama">belum tersedia</b>
+                            <small id="profil-level">belum tersedia</small>
+                        </div>
+                    </div>
+                    <div class="jalur"><i id="profil-progres"></i></div>
+                    <div class="baris-data" style="border-top: none; padding-bottom: 0;">
+                        <small id="profil-deskripsi" style="color: var(--tinta-lembut);"></small>
+                    </div>
+                </section>
+            </aside>
+        </main>
+
+        <!-- ======================= Musik ======================= -->
+        <main class="tampilan musik" id="lihat-musik">
+            <section class="kartu pemutar">
+                <div class="sampul-besar"><img id="musik-sampul" alt="" hidden></div>
+                <div>
+                    <h2 id="musik-judul">Tidak ada lagu</h2>
+                    <div class="artis" id="musik-artis"></div>
+                </div>
+                <div>
+                    <div class="bar-seek" id="musik-seek" title="Klik untuk melompat ke bagian lagu">
+                        <div class="jalur"><i id="musik-posisi"></i></div>
+                    </div>
+                    <div class="waktu"><span id="musik-sekarang">0:00</span><span id="musik-durasi">0:00</span></div>
+                </div>
+                <div class="kendali-besar">
+                    <button data-musik="shuffle" id="musik-acak" title="Acak urutan">&#8646;</button>
+                    <button data-musik="prev" title="Lagu sebelumnya">&#9198;</button>
+                    <button data-musik="toggle" class="putar tombol-putar" title="Putar atau jeda">&#9205;</button>
+                    <button data-musik="next" title="Lagu berikutnya">&#9197;</button>
+                    <button data-musik="openOnline" title="Buka musik online">&#127760;</button>
+                </div>
+                <label class="volume">
+                    Volume
+                    <input type="range" id="musik-volume" min="0" max="1" step="0.01" value="0.8">
+                    <span id="musik-volume-angka">80%</span>
+                </label>
+            </section>
+
+            <section class="kartu daftar">
+                <div class="tab" role="tablist">
+                    <button class="aktif" data-daftar="lokal" role="tab">Lokal</button>
+                    <button data-daftar="online" role="tab">Online</button>
+                </div>
+                <ul class="lagu-lagu" id="daftar-lagu"></ul>
+            </section>
+        </main>
+
+        <!-- ======================= Pengaturan ======================= -->
+        <main class="tampilan pengaturan" id="lihat-pengaturan">
+            <nav class="kartu kelompok" id="kelompok-setelan" aria-label="Kelompok pengaturan"></nav>
+            <section class="kartu setelan" id="isi-setelan">
+                <p class="kosong">Memuat pengaturan...</p>
+            </section>
+            <footer class="kartu kaki-pengaturan">
+                <span id="status-setelan">Sebagian setelan langsung berlaku. Sisanya berlaku setelah Terapkan.</span>
+                <div class="kanan">
+                    <button class="tautan" data-aksi="openOptions">Buka Pengaturan aplikasi</button>
+                    <button class="tombol-isi" id="tombol-terapkan">Terapkan</button>
+                </div>
+            </footer>
+        </main>
+
+        <footer class="kaki">
+            <span>Ctrl+Alt+T mengembalikan tampilan ke tema Default.</span>
+            <button data-aksi="quit">Keluar</button>
+        </footer>
+    </div>
+
+    <script>
+        // Label tampilan untuk kunci setelan engine. Yang tidak ada di sini
+        // memakai label dari engine apa adanya, jadi setelan baru tetap muncul.
+        const LABEL_SETELAN = {
+            guiTheme: 'Tema GUI',
+            idleReturn: 'Kembali ke layar judul saat menu diam 20 detik',
+            snowFeatureEnabled: 'Efek salju',
+            rpcEnabled: 'Discord Rich Presence',
+            enableGifOverlay: 'Media overlay bebas (GIF, gambar, video, audio)',
+            gameGifInteractionLock: 'Kunci posisi media overlay',
+            resolution: 'Resolusi jendela',
+            isFullscreen: 'Layar penuh',
+            webgpuEnabled: 'Akselerasi WebGPU',
+            webgpuVisualizerStyle: 'Gaya visualizer WebGPU',
+            enableVideoWallpaper: 'Wallpaper video',
+            enableHiddenWallpaperSettings: 'Panel wallpaper cepat',
+            followMusic: 'Wallpaper mengikuti judul lagu',
+            autoChangeWallpaper: 'Ganti wallpaper otomatis',
+            autoChangeInterval: 'Selang ganti wallpaper (menit)',
+            randomWallpaperOrder: 'Urutan wallpaper acak',
+            darkness: 'Kegelapan',
+            wallpaperBlur: 'Blur',
+            wallpaperGrayscale: 'Grayscale',
+            wallpaperZoom: 'Zoom',
+            miniPlayerFeatureEnabled: 'Mini player',
+            miniPlayerHideOnCursor: 'Sembunyikan mini player saat kursor mendekat',
+            overlayEnabled: 'Overlay pemutar (Alt+S)',
+            rhythmOverlayEnabled: 'Overlay rhythm',
+            rhythmHideNowPlaying: 'Sembunyikan panel lagu di overlay rhythm',
+            dynamicThemeEnabled: 'Dynamic Theme YouTube Music',
+            dynamicThemeMode: 'Mode Dynamic Theme',
+            playbackSpeed: 'Kecepatan putar',
+            dynamicMusicPlayerStylingEnabled: 'Warna pemutar lokal mengikuti sampul',
+            adSkipperEnabled: 'Lewati iklan',
+            autoMuteAds: 'Bisukan iklan otomatis',
+            autoSkipAds: 'Klik lewati iklan otomatis',
+            showLogOverlay: 'Overlay log',
+            debugHud: 'HUD beban kerja',
+            rememberSettings: 'Ingat setelan saat ini',
+            clearRememberedSettings: 'Hapus setelan yang diingat',
+            connectInternet: 'Sambungkan ke internet',
+            disconnectInternet: 'Putuskan internet',
+            checkUpdate: 'Cek pembaruan',
+            openDevTools: 'Buka DevTools aplikasi',
+            openThemeDevTools: 'Buka DevTools tema'
+        };
+
+        const LABEL_KELOMPOK = {
+            game: 'Umum',
+            display: 'Tampilan',
+            wallpaper: 'Wallpaper',
+            musicPlayer: 'Pemutar musik',
+            network: 'Jaringan',
+            update: 'Pembaruan',
+            debug: 'Debug'
+        };
+
+        const JEJAK = { beranda: 'Menu utama', musik: 'Musik', pengaturan: 'Pengaturan' };
+
+        const jam = (detik) => {
+            const d = Math.max(0, Math.floor(Number(detik) || 0));
+            return Math.floor(d / 60) + ':' + String(d % 60).padStart(2, '0');
+        };
+
+        function pasangGambar(img, alamat) {
+            if (!alamat) {
+                img.hidden = true;
+                img.removeAttribute('src');
+                return;
+            }
+            if (img.getAttribute('src') === alamat) return;
+            img.hidden = true;
+            img.onload = () => { img.hidden = false; };
+            img.onerror = () => { img.hidden = true; };
+            img.src = alamat;
+        }
+
+        function buat(tag, kelas, teks) {
+            const el = document.createElement(tag);
+            if (kelas) el.className = kelas;
+            if (teks !== undefined) el.textContent = teks;
+            return el;
+        }
+
+        GapShell.onReady((shell) => {
+            document.getElementById('nama-tema').textContent = shell.theme.name;
+
+            const belumAda = [];
+            document.querySelectorAll('.lencana[data-butuh]').forEach((lencana) => {
+                const nama = lencana.dataset.butuh;
+                if (shell.theme.has(nama)) lencana.remove();
+                else belumAda.push(nama);
+            });
+
+            document.getElementById('cip-kapabilitas').textContent = belumAda.length
+                ? belumAda.length + ' panel menunggu kapabilitas'
+                : 'semua panel memakai data sungguhan';
+
+            const kunjungan = (shell.theme.storage.get('kunjungan') || 0) + 1;
+            shell.theme.storage.set('kunjungan', kunjungan);
+            document.getElementById('cip-kunjungan').textContent = 'kunjungan ke-' + kunjungan;
+
+            const pasang = (nama, gambar) => {
+                if (!shell.theme.has(nama)) return;
+                gambar(shell[nama].state());
+                shell[nama].on('change', gambar);
+            };
+
+            const isi = (id, teks) => { document.getElementById(id).textContent = teks; };
+
+            // ---------------- Pindah tampilan ----------------
+
+            function tampilkan(nama) {
+                if (nama === 'pengaturan' && !shell.theme.has('options')) {
+                    // Engine lama tanpa kapabilitas options: pakai modal aplikasi.
+                    shell.nav.openOptions();
+                    return;
+                }
+                document.body.dataset.lihat = nama;
+                isi('jejak', JEJAK[nama] || '');
+                document.querySelectorAll('.rel-tombol[data-lihat]').forEach((t) => {
+                    t.classList.toggle('aktif', t.dataset.lihat === nama);
+                });
+                // Katalog pengaturan tidak dikirim berkala. Tiap kali halaman
+                // ini dibuka, engine diminta menyelaraskan dengan setelan
+                // tersimpan dan mengirim katalog terbaru.
+                if (nama === 'pengaturan') shell.options.refresh();
+            }
+
+            document.querySelectorAll('[data-lihat]').forEach((el) => {
+                el.addEventListener('click', () => tampilkan(el.dataset.lihat));
+            });
+            tampilkan('beranda');
+
+            // ---------------- Beranda ----------------
+
+            pasang('profile', (p) => {
+                if (!p) return;
+                isi('profil-nama', p.name || 'tanpa nama');
+                isi('profil-level', p.level || '');
+                isi('profil-deskripsi', p.description || '');
+                document.getElementById('profil-progres').style.width = (p.levelPercent || 0) + '%';
+                pasangGambar(document.getElementById('profil-avatar'), p.avatarUrl);
+            });
+
+            pasang('ping', (p) => {
+                if (!p) return;
+                isi('status-ping', p.connected ? `${p.latencyMs} ms (${p.quality})` : 'tidak terhubung');
+            });
+
+            pasang('wallpaper', (w) => {
+                if (!w) return;
+                isi('status-wallpaper', w.name || 'tidak ada');
+            });
+
+            pasang('system', (s) => {
+                if (!s) return;
+                isi('status-versi', s.appVersion || 'tidak terbaca');
+                const u = s.update || {};
+                isi('status-update', u.latestVersion ? `${u.status} (${u.latestVersion})` : (u.status || 'belum dicek'));
+            });
+
+            document.getElementById('tombol-ganti-wallpaper').addEventListener('click', () => shell.wallpaper.next());
+            document.getElementById('tombol-cek-update').addEventListener('click', () => shell.system.checkUpdate());
+
+            // ---------------- Musik ----------------
+
+            let musik = null;
+            let daftarAktif = shell.theme.storage.get('daftar') === 'online' ? 'online' : 'lokal';
+            // Slider volume yang sedang digeser jangan ditimpa nilai dari engine;
+            // nilai itu tertinggal satu siaran dan bikin slidernya meloncat balik.
+            let geserVolume = false;
+
+            function gambarDaftar() {
+                const ul = document.getElementById('daftar-lagu');
+                ul.innerHTML = '';
+                document.querySelectorAll('.tab button').forEach((b) => b.classList.toggle('aktif', b.dataset.daftar === daftarAktif));
+                if (!musik) return;
+
+                const online = daftarAktif === 'online';
+                const lagu = online ? (musik.onlineQueue || []) : (musik.queue || []);
+                if (!lagu.length) {
+                    const kosong = buat('li', 'kosong');
+                    kosong.style.display = 'block';
+                    kosong.style.cursor = 'default';
+                    if (online) {
+                        kosong.append('Daftar online muncul setelah playlist YouTube Music dibuka.');
+                        kosong.append(buat('br'));
+                        kosong.append(buat('br'));
+                        const tombol = buat('button', 'tombol-garis', 'Buka musik online');
+                        tombol.addEventListener('click', () => shell.musicPlayer.openOnline());
+                        kosong.append(tombol);
+                    } else {
+                        kosong.append('Belum ada lagu di playlist lokal.');
+                    }
+                    ul.append(kosong);
+                    return;
+                }
+
+                lagu.forEach((l, i) => {
+                    const li = buat('li');
+                    const sekarang = online
+                        ? (musik.source === 'online' && l.title && l.title === musik.title)
+                        : (musik.source === 'local' && i === musik.index);
+                    if (sekarang) li.classList.add('sekarang');
+                    li.append(buat('span', 'no', sekarang ? '▶' : String(i + 1)));
+                    const teks = buat('div');
+                    teks.append(buat('b', '', l.title || 'Tanpa judul'));
+                    if (l.artist) teks.append(buat('small', '', l.artist));
+                    li.append(teks);
+                    li.addEventListener('click', () => {
+                        if (online) shell.musicPlayer.playOnlineIndex(i);
+                        else shell.musicPlayer.playIndex(i);
+                    });
+                    ul.append(li);
+                });
+            }
+
+            document.querySelectorAll('.tab button').forEach((b) => {
+                b.addEventListener('click', () => {
+                    daftarAktif = b.dataset.daftar;
+                    shell.theme.storage.set('daftar', daftarAktif);
+                    gambarDaftar();
+                });
+            });
+
+            // Daftar digambar ulang hanya saat isinya atau lagu aktifnya berubah,
+            // bukan tiap kabar posisi.
+            let sidikDaftar = '';
+
+            pasang('musicPlayer', (m) => {
+                if (!m) return;
+                musik = m;
+                const judul = m.title || 'Tidak ada lagu';
+                const artis = m.artist || (m.source === 'online' ? 'musik online' : '');
+                const persen = (m.position.percent || 0) + '%';
+
+                isi('lagu-judul', judul);
+                isi('lagu-artis', artis);
+                isi('lagu-waktu', `${jam(m.position.currentTime)} / ${jam(m.position.duration)}`);
+                document.getElementById('lagu-posisi').style.width = persen;
+
+                isi('musik-judul', judul);
+                isi('musik-artis', artis);
+                isi('musik-sekarang', jam(m.position.currentTime));
+                isi('musik-durasi', jam(m.position.duration));
+                document.getElementById('musik-posisi').style.width = persen;
+                document.getElementById('musik-acak').style.color = m.shuffle ? 'var(--aksen)' : '';
+
+                document.querySelectorAll('.tombol-putar').forEach((t) => {
+                    t.innerHTML = m.playing ? '&#9208;' : '&#9205;';
+                });
+
+                ['lagu-sampul', 'musik-sampul'].forEach((id) => pasangGambar(document.getElementById(id), m.albumArtUrl));
+
+                if (!geserVolume) {
+                    document.getElementById('musik-volume').value = m.volume;
+                    isi('musik-volume-angka', Math.round((m.volume || 0) * 100) + '%');
+                }
+
+                const warna = m.palette || {};
+                if (warna.vibrant) {
+                    const gradasi = `linear-gradient(90deg, ${warna.vibrant}, ${warna.darkVibrant || warna.vibrant})`;
+                    document.getElementById('lagu-posisi').style.background = gradasi;
+                    document.getElementById('musik-posisi').style.background = gradasi;
+                }
+
+                const sidik = JSON.stringify([m.queue, m.onlineQueue, m.index, m.source, m.title]);
+                if (sidik !== sidikDaftar) {
+                    sidikDaftar = sidik;
+                    gambarDaftar();
+                }
+            });
+
+            document.querySelectorAll('[data-musik]').forEach((tombol) => {
+                tombol.addEventListener('click', () => shell.musicPlayer[tombol.dataset.musik]());
+            });
+
+            document.getElementById('musik-seek').addEventListener('click', (e) => {
+                if (!musik || !(musik.position.duration > 0)) return;
+                const kotak = e.currentTarget.getBoundingClientRect();
+                const rasio = Math.min(1, Math.max(0, (e.clientX - kotak.left) / kotak.width));
+                shell.musicPlayer.seek(rasio * musik.position.duration);
+            });
+
+            const volume = document.getElementById('musik-volume');
+            volume.addEventListener('input', () => {
+                geserVolume = true;
+                isi('musik-volume-angka', Math.round(volume.value * 100) + '%');
+                shell.musicPlayer.setVolume(Number(volume.value));
+            });
+            volume.addEventListener('change', () => { geserVolume = false; });
+
+            // ---------------- Pengaturan ----------------
+
+            let opsi = null;
+            let kelompokAktif = shell.theme.storage.get('kelompok') || 'game';
+
+            function kontrolUntuk(item) {
+                if (item.type === 'toggle') {
+                    const wadah = buat('label', 'saklar');
+                    const input = buat('input');
+                    input.type = 'checkbox';
+                    input.checked = !!item.value;
+                    input.disabled = item.disabled;
+                    input.addEventListener('change', () => shell.options.set(item.key, input.checked));
+                    wadah.append(input, buat('span'));
+                    return wadah;
+                }
+                if (item.type === 'select') {
+                    const select = buat('select');
+                    (item.choices || []).forEach((c) => {
+                        const o = buat('option', '', c.label);
+                        o.value = c.value;
+                        select.append(o);
+                    });
+                    select.value = item.value;
+                    select.disabled = item.disabled;
+                    select.addEventListener('change', () => shell.options.set(item.key, select.value));
+                    return select;
+                }
+                if (item.type === 'range') {
+                    const wadah = buat('div', 'geser');
+                    const input = buat('input');
+                    input.type = 'range';
+                    if (item.min !== null) input.min = item.min;
+                    if (item.max !== null) input.max = item.max;
+                    if (item.step !== null) input.step = item.step;
+                    input.value = item.value;
+                    input.disabled = item.disabled;
+                    const angka = buat('output', '', String(item.value));
+                    input.addEventListener('input', () => { angka.textContent = input.value; });
+                    input.addEventListener('change', () => shell.options.set(item.key, Number(input.value)));
+                    wadah.append(input, angka);
+                    return wadah;
+                }
+                if (item.type === 'number') {
+                    const input = buat('input');
+                    input.type = 'number';
+                    if (item.min !== null) input.min = item.min;
+                    if (item.max !== null) input.max = item.max;
+                    input.value = item.value;
+                    input.disabled = item.disabled;
+                    input.addEventListener('change', () => shell.options.set(item.key, Number(input.value)));
+                    return input;
+                }
+                const tombol = buat('button', 'tombol-garis', 'Jalankan');
+                tombol.disabled = item.disabled;
+                tombol.addEventListener('click', () => shell.options.run(item.key));
+                return tombol;
+            }
+
+            function gambarPengaturan() {
+                const nav = document.getElementById('kelompok-setelan');
+                const wadah = document.getElementById('isi-setelan');
+                if (!opsi || !Array.isArray(opsi.groups)) return;
+
+                const ada = opsi.groups.filter((g) => g.items.length);
+                if (!ada.some((g) => g.id === kelompokAktif)) kelompokAktif = ada.length ? ada[0].id : '';
+
+                nav.innerHTML = '';
+                ada.forEach((g) => {
+                    const tombol = buat('button', g.id === kelompokAktif ? 'aktif' : '', LABEL_KELOMPOK[g.id] || g.label);
+                    tombol.addEventListener('click', () => {
+                        kelompokAktif = g.id;
+                        shell.theme.storage.set('kelompok', g.id);
+                        gambarPengaturan();
+                    });
+                    nav.append(tombol);
+                });
+
+                // Posisi gulir dipertahankan: katalog dikirim ulang tiap kali
+                // satu setelan berubah, dan halaman yang lompat ke atas tiap
+                // klik terasa rusak.
+                const gulir = wadah.scrollTop;
+                wadah.innerHTML = '';
+                const kelompok = ada.find((g) => g.id === kelompokAktif);
+                (kelompok ? kelompok.items : []).forEach((item) => {
+                    const baris = buat('div', 'setelan-baris' + (item.disabled ? ' mati' : ''));
+                    baris.append(buat('b', '', LABEL_SETELAN[item.key] || item.label));
+                    baris.append(kontrolUntuk(item));
+                    if (item.description) baris.append(buat('p', '', item.description));
+                    wadah.append(baris);
+                });
+                if (kelompok && kelompok.id === 'update' && opsi.status && opsi.status.appVersion) {
+                    const baris = buat('div', 'setelan-baris');
+                    baris.append(buat('b', '', 'Versi terpasang'), buat('span', '', opsi.status.appVersion));
+                    wadah.prepend(baris);
+                }
+                if (kelompok && kelompok.id === 'network' && opsi.status) {
+                    const baris = buat('div', 'setelan-baris');
+                    baris.append(buat('b', '', 'Akses internet aplikasi'), buat('span', '', opsi.status.internetAllowed ? 'diizinkan' : 'belum diizinkan'));
+                    wadah.prepend(baris);
+                }
+                wadah.scrollTop = gulir;
+
+                const status = document.getElementById('status-setelan');
+                status.className = opsi.pending ? 'tertunda' : '';
+                status.textContent = opsi.pending
+                    ? 'Ada perubahan yang menunggu Terapkan.'
+                    : 'Sebagian setelan langsung berlaku. Sisanya berlaku setelah Terapkan.';
+            }
+
+            if (shell.theme.has('options')) {
+                shell.options.on('change', (o) => { opsi = o; gambarPengaturan(); });
+                document.getElementById('tombol-terapkan').addEventListener('click', () => shell.options.apply());
+            }
+        });
+
+        document.querySelectorAll('[data-aksi]').forEach((el) => {
+            const aksi = el.dataset.aksi;
+            if (!aksi) return;
+            el.addEventListener('click', () => GapShell.nav[aksi]());
+        });
+    </script>
+</body>
+
+</html>

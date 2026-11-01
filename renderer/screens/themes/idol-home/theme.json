@@ -1,0 +1,16 @@
+{
+    "id": "idol-home",
+    "name": "Idol Home",
+    "version": "2.0.0",
+    "author": "",
+    "engineApi": 1,
+    "tier": "shell",
+    "entry": "shell.html",
+    "capabilities": {
+        "nav": "custom",
+        "profile": "custom",
+        "wallpaper": "builtin",
+        "musicPlayer": "custom",
+        "ping": "custom"
+    }
+}

@@ -768,6 +768,7 @@ try {
 // Menghitung hash SHA-256 dari file
 function calculateFileHash(filePath) {
     try {
+const guiThemeLoader = require('./gui-theme/theme-loader');
         if (!fs.existsSync(filePath)) return null;
         const content = fs.readFileSync(filePath);
         return crypto.createHash('sha256').update(content).digest('hex');
@@ -5214,6 +5215,11 @@ app.on('ready', () => {
                         // Ini memastikan switch di overlay selalu sinkron dengan status asli
                         overlayWindow.webContents.send('initial-settings-sync', {
                             snow: isSnowFeatureEnabled,
+    // Pagar sesi tema dan handler IPC-nya harus berdiri sebelum jendela mana pun
+    // dibuat: permukaan tema memakai partition tersendiri, dan partition itu tidak
+    // boleh sempat hidup tanpa pagar jaringannya.
+    guiThemeLoader.install();
+
                             miniPlayer: isMiniPlayerFeatureEnabled
                         });
                     }

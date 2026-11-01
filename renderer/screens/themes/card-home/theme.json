@@ -1,0 +1,20 @@
+{
+    "id": "card-home",
+    "name": "Beranda Kartu",
+    "version": "0.2.0",
+    "author": "",
+    "engineApi": 1,
+    "tier": "shell",
+    "entry": "shell.html",
+    "appCss": "app.css",
+    "capabilities": {
+        "nav": "custom",
+        "profile": "custom",
+        "wallpaper": "custom",
+        "videoWallpaper": "off",
+        "ping": "custom",
+        "system": "custom",
+        "musicPlayer": "custom",
+        "options": "custom"
+    }
+}

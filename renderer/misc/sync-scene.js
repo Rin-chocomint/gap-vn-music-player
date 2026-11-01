@@ -95,7 +95,7 @@ ipcRenderer.on('configure-scene', async (event, config) => {
 
             // Kirim paket lengkap ke webview
             const webview = document.getElementById('external-webview');
-            if (webview && webview.getWebContentsId()) {
+            if (isWebviewAttached(webview)) {
                 webview.send('setting-update', {
                     adSkipperEnabled: isEnabled,
                     autoMuteAds: autoMuteVal,
@@ -340,7 +340,7 @@ ipcRenderer.on('setting-update', (event, settings) => {
         const webview = document.getElementById('external-webview');
 
         // memastikan webview siap
-        if (webview && webview.getWebContentsId()) {
+        if (isWebviewAttached(webview)) {
             console.log('[Index] Meneruskan paket lengkap ke Webview...');
 
             // Jangan filter properti, kirimkan object settings apa adanya

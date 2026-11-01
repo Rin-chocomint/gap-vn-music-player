@@ -22,8 +22,10 @@
     <link rel="stylesheet" href="./renderer/screens/developer.css">
     <link rel="stylesheet" href="./renderer/screens/title.css">
     <link rel="stylesheet" href="./renderer/screens/main-menu.css">
-    <!-- GUI Themes (skin menu utama) -->
-    <link rel="stylesheet" href="./renderer/screens/themes/idol-home.css">
+    <!-- GUI Theme: berkas CSS milik tiap tema dimuat runtime oleh
+         theme-surface.js, jadi tidak ada <link> per tema di sini. Yang
+         tetap statis cuma gaya permukaan untuk tema tingkat shell. -->
+    <link rel="stylesheet" href="./renderer/screens/themes/theme-surface.css">
 
     <!-- Musik -->
     <link rel="stylesheet" href="./renderer/musik/player.css">
@@ -588,11 +590,13 @@
                     </div>
 
                     <div class="option-row"
-                        data-description="Memilih tema/skin tampilan GUI menu utama. 'Idol Home' menata ulang menu utama menyerupai home-screen game (panel profil kiri-atas + bilah navigasi bawah).">
+                        data-description="Memilih tema tampilan aplikasi. Tema bertanda (shell) menggambar menu utamanya sendiri. Tema buatanmu diletakkan di folder gui-themes pada data aplikasi. Tekan Ctrl+Alt+T kapan saja untuk kembali ke tema Default.">
                         <label for="gui-theme-select">GUI Theme :</label>
+                        <!-- Isi dropdown dirakit runtime dari hasil pindai folder
+                             tema. Opsi Default sengaja tetap ditulis di sini sebagai
+                             jaring kalau daftar tema gagal dimuat. -->
                         <select id="gui-theme-select">
                             <option value="default">Default</option>
-                            <option value="idol-home">Idol Home</option>
                         </select>
                     </div>
                     <div class="option-row"
@@ -844,6 +848,12 @@
                         <button id="open-main-devtools" class="debug-button">Buka</button>
                     </div>
 
+                    <div class="option-row"
+                        data-description="Membuka konsol developer untuk halaman tema GUI yang sedang dipakai. DevTools jendela utama tidak bisa memeriksa isinya, karena tema berjalan sebagai halaman terpisah. Pintasan: Ctrl+Alt+I.">
+                        <span class="label-text">Buka DevTool Tema GUI</span>
+                        <button id="open-theme-devtools" class="debug-button">Buka</button>
+                    </div>
+
 
                     <div class="option-row-checkbox"
                         data-description="Menampilkan/menyembunyikan overlay log real-time di bagian bawah layar. Berguna untuk debug tanpa membuka konsol.">
@@ -1082,6 +1092,9 @@
     <script src="./renderer/settings/options-quit.js"></script>
     <script src="./renderer/settings/options-update.js"></script>
     <script src="./renderer/musik/overlay-player.js"></script>
+    <script src="./renderer/screens/themes/theme-options.js"></script>
+    <script src="./renderer/screens/themes/theme-state.js"></script>
+    <script src="./renderer/screens/themes/theme-surface.js"></script>
     <script src="./renderer/musik/online-webview.js"></script>
     <script src="./renderer/musik/music-profiles.js"></script>
     <script src="./renderer/screens/title.js"></script>
