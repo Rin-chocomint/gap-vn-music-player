@@ -131,6 +131,12 @@
     --vn-control-size: 44px;
     --vn-auto-active-bg: #FFD700;
     --vn-auto-active-color: black;
+    /* Skip meminjam aksen AUTO lewat var(), bukan menyalin nilainya: kelima tema
+       sudah menimpa --vn-auto-active-* dan dengan ini tombol SKIP ikut berganti
+       warna di semuanya tanpa satu baris pun ditambahkan ke berkas tema. Kreator
+       yang memang ingin membedakannya tinggal menimpa dua variabel di bawah. */
+    --vn-skip-active-bg: var(--vn-auto-active-bg);
+    --vn-skip-active-color: var(--vn-auto-active-color);
 
     /* === Backlog === */
     --vn-backlog-bg: rgba(0, 0, 0, 0.9);
@@ -149,6 +155,11 @@
     --vn-settings-text-secondary: #a4abb6;
     --vn-settings-text-muted: #5f6368;
     --vn-settings-tertiary: #16181d;
+    /* Latar kartu di dalam modal Pengaturan. Menumpang --vn-settings-tertiary
+       lewat var() supaya kelima tema ikut tanpa satu baris pun ditambahkan ke
+       berkas tema; menulis rgba(255,255,255,.03) langsung akan menghilang di
+       tema terang. */
+    --vn-settings-card-bg: var(--vn-settings-tertiary);
     --vn-settings-border: rgba(255, 255, 255, 0.05);
     --vn-settings-accent: #ff6b6b;
     --vn-settings-bgm-color: #05d9e8;

@@ -14,8 +14,10 @@ const VNI18n = (() => {
     // Fallback bahasa dasar (id). Selalu tersedia walau file locale gagal dibaca.
     const BASE_ID = {
         backToHubTitle: 'Kembali ke Menu Novel',
-        rollbackTitle: 'Mundur satu baris (atau scroll ke atas)',
+        rollbackTitle: 'Mundur satu baris (scroll ke atas atau PageUp)',
         auto: 'AUTO',
+        skip: 'SKIP',
+        skipTitle: 'Lewati teks (tahan Ctrl)',
         selectSlot: 'Pilih Slot',
         saveGame: 'Simpan Permainan',
         loadGame: 'Muat Permainan',
@@ -24,14 +26,38 @@ const VNI18n = (() => {
         sectionAudio: ' Audio', volumeBgm: 'Volume BGM', volumeVoice: 'Volume Voice', volumeSfx: 'Volume SFX',
         sectionDisplay: ' Tampilan', fullscreen: 'Mode Fullscreen',
         sectionText: 'Teks', textSpeed: 'Kecepatan Teks', autoDelay: 'Jeda Auto Mode',
+        skipSeenOnly: 'Lewati hanya teks yang sudah dibaca',
         saveBtn: 'Simpan',
+        sectionKeyboard: '⌨️ Papan Ketik', keySpace: 'Spasi',
+        keyAdvance: 'Lanjutkan cerita', keySkip: 'Tahan untuk melewati teks',
+        keyRollback: 'Mundur satu baris',
+        keyMenu: 'Buka atau tutup menu', keyBacklog: 'Riwayat percakapan',
+        keyToggleUI: 'Sembunyikan antarmuka',
+        keyChoicePrev: 'Pilihan sebelumnya', keyChoiceNext: 'Pilihan berikutnya',
         chapterDone: 'Chapter Selesai', nextChapter: 'Chapter Selanjutnya',
         replayChapter: 'Ulangi Chapter', backToMenu: 'Kembali ke Menu',
         emptySlot: 'Slot Kosong', overwriteSlot: 'Timpa slot ini?', noSaveInSlot: 'Tidak ada save di slot ini.',
+        // Nama kedua slot khusus sengaja Inggris, bukan diterjemahkan. "Otomatis"
+        // dan "Cepat" secara harfiah benar tapi tak langsung terbaca sebagai NAMA
+        // slot; pemain visual novel sudah mengenal Auto Save dan Quick Save.
+        slotAuto: 'Auto Save', slotQuick: 'Quick Save',
+        slotAutoLocked: 'Slot Auto Save diisi engine sendiri, tidak bisa ditimpa.',
+        savedToSlot: 'Permainan tersimpan di Slot {slot}.',
+        quickSaved: 'Tersimpan ke Quick Save.',
+        noQuickSave: 'Belum ada Quick Save.',
+        quickLoadConfirm: 'Muat Quick Save? Kemajuan yang belum disimpan akan hilang.',
+        loadConfirm: 'Muat slot ini? Kemajuan yang belum disimpan akan hilang.',
+        keyQuickSave: 'Quick Save', keyQuickLoad: 'Quick Load',
     };
 
     let _dict = Object.assign({}, BASE_ID);
     let _lang = 'id';
+
+    // Player terisolasi (VN-06 C2) tidak membaca berkas: kamus bahasa aktif datang
+    // dari main bersama context chapter, sudah disaring jadi string saja.
+    function _isolatedPort() {
+        return (typeof VNEnginePort !== 'undefined' && VNEnginePort.isolated) ? VNEnginePort : null;
+    }
 
     function _localesDir() {
         try {
@@ -47,6 +73,12 @@ const VNI18n = (() => {
 
     function _loadDict(lang) {
         if (!lang || lang === 'default' || lang === 'id') return Object.assign({}, BASE_ID);
+        const port = _isolatedPort();
+        if (port) {
+            const ctx = port.context();
+            const locale = ctx && ctx.locale;
+            return Object.assign({}, BASE_ID, (locale && locale.lang === lang && locale.strings) || {});
+        }
         try {
             const fs = require('fs');
             const path = require('path');
@@ -89,7 +121,7 @@ const VNI18n = (() => {
          */
         async init() {
             try {
-                const { ipcRenderer } = require('electron');
+                const { ipcRenderer } = (typeof VNEnginePort !== 'undefined') ? VNEnginePort : require('electron');
                 const lang = await ipcRenderer.invoke('vn-engine:get-language');
                 this.setLang(lang);
             } catch (e) {

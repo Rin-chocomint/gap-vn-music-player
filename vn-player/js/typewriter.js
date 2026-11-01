@@ -22,7 +22,7 @@
  */
 
 const VNTypewriter = (() => {
-    const { ipcRenderer } = require('electron');
+    const { ipcRenderer } = (typeof VNEnginePort !== 'undefined') ? VNEnginePort : require('electron');
     const { dom, state } = VNState;
 
     const STYLE_TAGS = { i: 'i', b: 'b', s: 's', u: 'u' };
@@ -184,6 +184,11 @@ const VNTypewriter = (() => {
      *  - sedang berhenti di [w]  → lanjutkan ketikan (resume), BUKAN skip semua
      *  - sedang mengetik biasa   → selesaikan seluruh baris seketika
      * Saat selesai penuh: jadwalkan auto-continue (auto mode) / langsung lanjut ([nw]).
+     *
+     * @returns {boolean} true bila fungsi ini SUDAH menjadwalkan permintaan baris
+     * berikutnya sendiri ([nw] atau auto mode). Mode skip membaca nilai ini: tanpa
+     * itu ia mengirim permintaan kedua di atas yang sudah dijadwalkan di sini dan
+     * satu baris terlewat tanpa pernah tampil.
      */
     function finishTyping() {
         clearTimeout(state.typewriterTimeout);
@@ -214,7 +219,7 @@ const VNTypewriter = (() => {
                 state.typewriterTimeout = setTimeout(resume, tok.ch !== undefined ? _delayMs() : 0);
             };
             resume();
-            return;
+            return false;
         }
 
         state.isTyping = false;
@@ -227,31 +232,42 @@ const VNTypewriter = (() => {
         }
         dom.dialogueText.classList.remove('typing');
 
+        // `[nw]` dan auto mode sama-sama memajukan cerita tanpa pemain memintanya,
+        // jadi keduanya memakai slot 'auto' yang sama pada VNLifecycle. Dua akibat
+        // yang keduanya memang diinginkan. Pertama, keduanya ikut berhenti selagi
+        // panel terbuka: kelanjutan yang menembak di belakang layar yang sedang
+        // dibaca adalah baris yang hilang tanpa jejak. Kedua, klik pemain sekarang
+        // benar-benar membatalkan kelanjutan yang menggantung; dulu `[nw]` memakai
+        // setTimeout telanjang yang tak dipegang siapa pun, jadi klik cepat di
+        // jendela 60 ms itu menghasilkan DUA permintaan untuk satu baris.
         const choicesVisible = dom.makeChoiceContainer.classList.contains('visible');
+        const mintaBarisBerikutnya = () => {
+            // Haknya satu per baris. Klik pemain yang keburu mendahului kelanjutan
+            // ini sudah mengambilnya, dan mengirim lagi berarti satu baris lewat
+            // tanpa pernah tampil.
+            if (!VNLifecycle.claimAdvance()) return;
+            if (state.isLabelPreviewMode) {
+                ipcRenderer.send('vn-engine:preview-label-next', ...VNLifecycle.sessionArgs());
+            } else {
+                ipcRenderer.send('vn-engine:request-next-line', ...VNLifecycle.sessionArgs());
+            }
+        };
+
         if (_noWait && !choicesVisible) {
             // [nw]: langsung lanjut tanpa menunggu klik/auto
             _noWait = false;
-            setTimeout(() => {
-                if (state.isLabelPreviewMode) {
-                    ipcRenderer.send('vn-engine:preview-label-next');
-                } else {
-                    ipcRenderer.send('vn-engine:request-next-line');
-                }
-            }, 60);
-            return;
+            VNLifecycle.afterAwake(mintaBarisBerikutnya, 60, 'auto');
+            return true;
         }
 
         if (state.isAutoMode) {
             if (!choicesVisible) {
-                state.autoModeTimeout = setTimeout(() => {
-                    if (state.isLabelPreviewMode) {
-                        ipcRenderer.send('vn-engine:preview-label-next');
-                    } else {
-                        ipcRenderer.send('vn-engine:request-next-line');
-                    }
-                }, Math.max(100, state.AUTO_MODE_DELAY));
+                VNLifecycle.afterAwake(mintaBarisBerikutnya,
+                    Math.max(100, state.AUTO_MODE_DELAY), 'auto');
+                return true;
             }
         }
+        return false;
     }
 
     return { typeWriter, finishTyping, stripTags, tokenize };

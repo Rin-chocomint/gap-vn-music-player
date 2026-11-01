@@ -46,6 +46,7 @@ const VNState = (() => {
         autoModeButton:      { role: 'btn-auto',          idLama: 'auto-mode-button' },
         historyButton:       { role: 'btn-history',       idLama: 'history-button' },
         rollbackButton:      { role: 'btn-rollback',      idLama: 'rollback-button' },
+        skipModeButton:      { role: 'btn-skip',          idLama: 'skip-mode-button' },
         backToHubButton:     { role: 'btn-hub',           idLama: 'back-to-hub-button' },
         backlogOverlay:      { role: 'backlog',           idLama: 'backlog-overlay' },
         backlogContent:      { role: 'backlog-content',   idLama: 'backlog-content' },
@@ -71,6 +72,7 @@ const VNState = (() => {
         textSpeedDisplay:    { role: 'text-speed-display',idLama: 'text-speed-display' },
         settingAutoDelay:    { role: 'set-auto-delay',    idLama: 'setting-auto-delay' },
         autoDelayDisplay:    { role: 'auto-delay-display',idLama: 'auto-delay-display' },
+        settingSkipSeenOnly: { role: 'set-skip-seen',     idLama: 'setting-skip-seen-only' },
         // — Lapis 3: non-tampilan (wajib, tapi memindahkannya tak berarti visual) —
         bgmAudio:            { role: 'bgm',               idLama: 'bgm-audio' },
         sfxAudio:            { role: 'sfx',               idLama: 'sfx-audio' },
@@ -358,10 +360,19 @@ const VNState = (() => {
         currentFullText: '',
         TYPE_SPEED: 45,
 
-        // Auto Mode
+        // Auto Mode. Timernya TIDAK disimpan di sini lagi: kelanjutan otomatis
+        // (auto mode dan `[nw]`) hidup di slot 'auto' milik VNLifecycle, supaya
+        // hitung mundurnya bisa dibekukan selagi panel terbuka. Field lama
+        // `autoModeTimeout` dicabut dengan sengaja; membiarkannya berarti
+        // `clearTimeout(state.autoModeTimeout)` berikutnya diam-diam tidak
+        // membatalkan apa pun.
         AUTO_MODE_DELAY: 2000,
         isAutoMode: false,
-        autoModeTimeout: null,
+
+        // Skip Mode. `skipSeenOnly` ikut disimpan bersama setting volume
+        // (audio-manager) karena itulah satu-satunya lumbung setting player yang
+        // dibaca Hub lewat VNHub.settings.
+        skipSeenOnly: false,
 
         // Transitions
         transitionDuration: 500,

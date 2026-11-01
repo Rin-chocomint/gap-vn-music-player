@@ -57,6 +57,29 @@ const VNAudio = (() => {
         try { return new URL(resolved, document.baseURI).href; } catch (e) { return resolved; }
     }
 
+    /**
+     * Pemutaran yang ditunda `delay` ms, dengan pemilik yang bisa membatalkannya.
+     *
+     * Dulu ini `setTimeout` telanjang, dan itu berarti suara milik baris yang sudah
+     * ditinggalkan tetap bunyi di atas baris berikutnya: pemain mengklik cepat,
+     * voice ber-delay satu detik dari dua baris lalu menyusul, dan yang terdengar
+     * bukan lagi kalimat yang sedang tampil. VNLifecycle membuang sisa itu begitu
+     * barisnya berganti.
+     *
+     * `slot` menutup celah kedua, yang tak bisa dilihat epoch: dua perintah pada
+     * BARIS YANG SAMA. Elemen voice cuma satu, jadi perintah kedua bukan suara
+     * tambahan melainkan pengganti, dan yang tertunda harus ikut batal. SFX
+     * sengaja tanpa slot: sfxIn transisi dan sfx entri sah berbunyi berurutan
+     * dalam satu baris, dan menyaring salah satunya justru menghilangkan suara
+     * yang memang diminta naskah.
+     */
+    function _mainkanTertunda(mainkan, delay, slot) {
+        if (slot) VNLifecycle.cancelSlot(slot);
+        const tunda = delay || 0;
+        if (tunda > 0) VNLifecycle.after(mainkan, tunda, slot);
+        else mainkan();
+    }
+
     // === BGM FALLBACK ===
     // `opts` (fade/loop) ikut dihormati DI SINI JUGA — kalau hanya jalur Web Audio yang
     // mendapatnya, satu fitur akan berperilaku beda di dua jalur: itu anatomi B1 yang
@@ -261,7 +284,7 @@ const VNAudio = (() => {
         el.id = 'vn-channel-' + nama;
         el.dataset.vnChannel = nama;
         document.body.appendChild(el);
-        c = { el: el, queue: null, qIndex: 0, baseVolume: 0.5 };
+        c = { el: el, queue: null, qIndex: 0, baseVolume: 0.5, cmdKey: '' };
         _channels.set(nama, c);
         return c;
     }
@@ -285,36 +308,130 @@ const VNAudio = (() => {
         if (!_chValidName(nama)) return;
         const o = opts || {};
         const c = _chGet(nama);
+        // Antrean disaring dulu, lalu SATU keputusan dipakai dua kali: yang menentukan
+        // identitas perintah harus persis yang menentukan apa yang diputar. Antrean
+        // kosong bukan playlist, jadi ia jatuh jadi null di sini dan perintahnya
+        // ditentukan `src`. Kalau keduanya dihitung terpisah, `{queue: [], src: 'a'}`
+        // dan `{queue: [], src: 'b'}` punya identitas yang sama dan lagu B tidak
+        // pernah terdengar.
+        const antrean = Array.isArray(o.queue) ? o.queue.filter(Boolean) : null;
+        const daftar = (antrean && antrean.length) ? antrean : null;
+
+        if (!o.src && !daftar) { stopChannel(nama, o.fade); return; }
+
+        // GERBANG IDEMPOTENSI. Ini yang membedakan "perintah baru" dari "payload
+        // yang sama datang lagi", dan tanpanya playlist tak pernah sampai ke track
+        // kedua: core.js MENGULANG seluruh daftar channel di SETIAP entri lewat
+        // `lastChannelState` (story-carry.js), justru supaya save/load dan rollback
+        // ikut benar. Jadi setiap baris dialog memanggil fungsi ini dengan perintah
+        // yang persis sama, dan dulu tiap panggilan menyetel qIndex ke 0.
+        //
+        // Yang membentuk identitasnya cuma apa yang diputar dan bagaimana ia
+        // berulang. Volume, pan, dan fade sengaja DI LUAR: mengubah volume bukan
+        // perintah memutar ulang, dan memasukkannya berarti kreator yang menurunkan
+        // volume satu channel memulai lagunya dari awal.
+        const kunci = _chKunciPerintah(o, daftar);
+        if (c.cmdKey === kunci) { _chSegarkanVolume(c, o); return; }
+        c.cmdKey = kunci;
+
         const fadeMs = _fadeMs(o.fade);
-        const daftar = Array.isArray(o.queue) ? o.queue.filter(Boolean) : null;
-
-        if (!o.src && !(daftar && daftar.length)) { stopChannel(nama, o.fade); return; }
-
         c.baseVolume = (o.volume !== undefined) ? o.volume : c.baseVolume;
-        const target = _chFinalVolume(c.baseVolume);
+        c.selesai = false;
+        c.gagalBeruntun = 0;
 
-        if (daftar && daftar.length) {
+        if (daftar) {
             c.queue = daftar;
             c.qIndex = 0;
             c.loopQueue = o.loop !== false;
             c.el.loop = false;                      // 'ended' wajib terpicu utk maju
             c.el.onended = () => {
-                if (!c.queue) return;
-                c.qIndex += 1;
-                if (c.qIndex >= c.queue.length) {
-                    if (!c.loopQueue) { c.el.onended = null; return; }
-                    c.qIndex = 0;
-                }
-                _chPlaySrc(c, c.queue[c.qIndex], target, 0);
+                // Track yang benar-benar sampai habis membatalkan hitungan gagal
+                // beruntun: daftar ini terbukti masih bisa dimainkan.
+                c.gagalBeruntun = 0;
+                _chMajuTrack(c);
             };
-            _chPlaySrc(c, c.queue[0], target, fadeMs);
+            // Track yang gagal dimuat tidak pernah memicu 'ended', jadi tanpa
+            // penjaga ini satu berkas yang salah nama membuat playlist berhenti
+            // diam-diam di tengah dan tak ada satu pun pesan.
+            c.el.onerror = () => {
+                if (!c.queue || !c.el.src) return;
+                console.error('[VN Audio] Track playlist gagal dimuat di channel "' +
+                    c.el.dataset.vnChannel + '": ' + c.queue[c.qIndex]);
+                c.gagalBeruntun += 1;
+                if (c.gagalBeruntun >= c.queue.length) {
+                    console.error('[VN Audio] Seluruh track playlist channel "' +
+                        c.el.dataset.vnChannel + '" gagal dimuat; channel dihentikan.');
+                    c.queue = null; c.el.onended = null; c.el.onerror = null;
+                    c.selesai = true;
+                    return;
+                }
+                _chMajuTrack(c);
+            };
+            _chPlaySrc(c, c.queue[0], _chFinalVolume(c.baseVolume), fadeMs);
             return;
         }
 
         // Track tunggal — queue sebelumnya (bila ada) dibatalkan.
-        c.queue = null; c.el.onended = null;
+        c.queue = null; c.el.onended = null; c.el.onerror = null;
         c.el.loop = o.loop !== false;
-        _chPlaySrc(c, o.src, target, fadeMs);
+        _chPlaySrc(c, o.src, _chFinalVolume(c.baseVolume), fadeMs);
+    }
+
+    /**
+     * Identitas satu perintah channel: apa yang diputar dan bagaimana ia berulang.
+     *
+     * Dipakai membandingkan perintah entri ini dengan yang sedang berjalan. Bentuknya
+     * string supaya perbandingannya satu operasi dan daftar track ikut terbandingkan
+     * isinya, bukan referensinya (payload carry membuat array baru tiap entri).
+     */
+    function _chKunciPerintah(o, daftar) {
+        return JSON.stringify([
+            daftar || null,
+            daftar ? null : String(o.src || ''),
+            o.loop !== false
+        ]);
+    }
+
+    /**
+     * Perintah yang sama datang lagi: jangan sentuh apa pun kecuali volumenya, dan
+     * itu pun hanya bila memang berubah.
+     *
+     * Menyetel ulang volume tanpa syarat akan MEMBATALKAN fade yang sedang berjalan.
+     * Fade dua detik yang dimulai di satu entri lalu payload-nya ikut terbawa ke
+     * entri berikutnya akan terpotong di tengah, dan yang terdengar bukan fade
+     * melainkan lompatan volume.
+     */
+    function _chSegarkanVolume(c, o) {
+        if (o.volume === undefined || o.volume === c.baseVolume) return;
+        c.baseVolume = o.volume;
+        _cancelFade(c.el);
+        c.el.volume = _chFinalVolume(c.baseVolume);
+    }
+
+    /**
+     * Maju ke track berikutnya dalam antrean.
+     *
+     * Volumenya dibaca dari `c.baseVolume` saat ini, bukan dari nilai yang tertangkap
+     * closure waktu antrean dipasang: volume boleh berubah di tengah daftar, dan
+     * track berikutnya harus mengikuti yang terbaru.
+     */
+    function _chMajuTrack(c) {
+        if (!c.queue) return;
+        c.qIndex += 1;
+        if (c.qIndex >= c.queue.length) {
+            if (!c.loopQueue) {
+                // Daftar habis dan memang tidak diulang. Channel berhenti di sini,
+                // dan perintah carry yang sama TIDAK akan memulainya lagi (kuncinya
+                // masih cocok). Untuk memutarnya ulang, kreator menghentikan
+                // channelnya dulu lalu memberi perintah antrean lagi.
+                c.selesai = true;
+                c.el.onended = null;
+                c.el.onerror = null;
+                return;
+            }
+            c.qIndex = 0;
+        }
+        _chPlaySrc(c, c.queue[c.qIndex], _chFinalVolume(c.baseVolume), 0);
     }
 
     function _chPlaySrc(c, src, target, fadeMs) {
@@ -339,8 +456,25 @@ const VNAudio = (() => {
         const c = _channels.get(nama);
         if (!c || !c.el) return;
         const fadeMs = _fadeMs(fade);
+        // Identitas perintah dilepas SEKARANG, bukan di ujung fade. Selama fade turun
+        // berjalan channel masih berbunyi, tapi sudah tidak menjalankan perintah siapa
+        // pun: perintah putar yang datang di tengah fade harus terbaca sebagai perintah
+        // baru, bukan carry identik yang ditelan gerbang idempotensi. Dulu kuncinya baru
+        // dilepas di callback, jadi permintaan putar di tengah fade di-return sebagai
+        // "sama saja", lalu callback stop lama mencabut src milik permintaan terbaru dan
+        // musiknya diam sampai ada payload lain yang membangunkannya.
+        //
+        // Yang membuat pengambilalihan itu aman: setiap jalan keluar `_chPlaySrc`
+        // memanggil `_cancelFade`, jadi timer fade stop mati bersama callback di
+        // bawah dan tidak pernah sempat mematikan perintah penggantinya.
+        //
+        // Penggerak antrean ikut dilepas di sini, kalau tidak track yang kebetulan
+        // habis di tengah fade akan memajukan daftar yang justru sedang dimatikan,
+        // dan `_chMajuTrack` membatalkan fade-nya sehingga channel ini tak pernah
+        // benar-benar berhenti.
+        c.cmdKey = ''; c.selesai = false; c.gagalBeruntun = 0;
+        c.queue = null; c.el.onended = null; c.el.onerror = null;
         const hentikan = () => {
-            c.queue = null; c.el.onended = null;
             if (!c.el.paused) c.el.pause();
             c.el.currentTime = 0;
             c.el.removeAttribute('src');
@@ -546,12 +680,7 @@ const VNAudio = (() => {
             });
         };
         
-        const finalDelay = delay || 0;
-        if (finalDelay > 0) {
-            setTimeout(playAudio, finalDelay);
-        } else {
-            playAudio();
-        }
+        _mainkanTertunda(playAudio, delay, null);
     }
 
     // === SFX ===
@@ -595,12 +724,7 @@ const VNAudio = (() => {
             dom.sfxAudio.play();
         };
 
-        const finalDelay = delay || 0;
-        if (finalDelay > 0) {
-            setTimeout(playAudio, finalDelay);
-        } else {
-            playAudio();
-        }
+        _mainkanTertunda(playAudio, delay, null);
     }
 
     // === VOICE FALLBACK ===
@@ -615,12 +739,7 @@ const VNAudio = (() => {
             });
         };
         
-        const finalDelay = delay || 0;
-        if (finalDelay > 0) {
-            setTimeout(playAudio, finalDelay);
-        } else {
-            playAudio();
-        }
+        _mainkanTertunda(playAudio, delay, 'voice');
     }
 
     // === VOICE ===
@@ -665,12 +784,7 @@ const VNAudio = (() => {
             dom.voiceAudio.play();
         };
 
-        const finalDelay = delay || 0;
-        if (finalDelay > 0) {
-            setTimeout(playAudio, finalDelay);
-        } else {
-            playAudio();
-        }
+        _mainkanTertunda(playAudio, delay, 'voice');
     }
 
     // === Volume Settings ===
@@ -699,6 +813,11 @@ const VNAudio = (() => {
                 state.sfxVolumeMultiplier = settings.sfx ?? 0.8;
                 if (settings.textSpeed != null) state.TYPE_SPEED = Math.max(10, settings.textSpeed);
                 if (settings.autoDelay != null) state.AUTO_MODE_DELAY = Math.max(100, settings.autoDelay);
+                // Bukan setting audio, tapi menumpang lumbung yang sama: ini
+                // SATU-SATUNYA berkas setting player yang juga dibaca Hub
+                // (VNHub.settings). Kunci kedua berarti Hub cuma melihat separuh
+                // pengaturan pemain.
+                if (settings.skipSeenOnly != null) state.skipSeenOnly = !!settings.skipSeenOnly;
                 console.log('[Settings] Volume dimuat:', settings);
             }
         } catch (e) {
@@ -715,7 +834,8 @@ const VNAudio = (() => {
             voice: state.voiceVolumeMultiplier,
             sfx: state.sfxVolumeMultiplier,
             textSpeed: state.TYPE_SPEED,
-            autoDelay: state.AUTO_MODE_DELAY
+            autoDelay: state.AUTO_MODE_DELAY,
+            skipSeenOnly: !!state.skipSeenOnly
         };
         localStorage.setItem('vn-player-volume-settings', JSON.stringify(settings));
         console.log('[Settings] Volume disimpan:', settings);

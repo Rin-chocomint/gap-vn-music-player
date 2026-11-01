@@ -54,6 +54,18 @@
     transform-origin: center;
 }
 
+/* Opsi yang sedang disorot panah atas/bawah. Sengaja memakai nilai hover yang
+   sama supaya kelima tema ikut tanpa satu pun variabel baru; outline-nya yang
+   membedakan sorotan papan ketik dari sekadar kursor yang lewat. */
+.choice.choice-selected {
+    background-color: var(--vn-choice-hover-bg);
+    color: var(--vn-choice-hover-color);
+    transform: scale(var(--vn-choice-hover-scale));
+    transform-origin: center;
+    outline: 2px solid var(--vn-choice-hover-color);
+    outline-offset: 2px;
+}
+
 /* ===== Input teks bebas (choice.inputType === 'text') =====
  * Memakai variabel CSS yang sama dengan .choice — otomatis konsisten di
  * semua tema player (default/dark-horror/light-romance/sci-fi/retro) tanpa

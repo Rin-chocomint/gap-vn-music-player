@@ -45,7 +45,8 @@
             <span>&#8617;</span>
         </div>
         <div id="top-right-controls">
-            <div id="rollback-button" data-player-role="btn-rollback" class="disabled" data-i18n-title="rollbackTitle" title="Mundur satu baris (atau scroll ke atas)">◀</div>
+            <div id="rollback-button" data-player-role="btn-rollback" class="disabled" data-i18n-title="rollbackTitle" title="Mundur satu baris (scroll ke atas atau PageUp)">◀</div>
+            <div id="skip-mode-button" data-player-role="btn-skip" data-i18n="skip" data-i18n-title="skipTitle" title="Lewati teks (tahan Ctrl)">SKIP</div>
             <div id="auto-mode-button" data-player-role="btn-auto" data-i18n="auto">AUTO</div>
             <div id="history-button" data-player-role="btn-history">📜</div>
         </div>
@@ -59,85 +60,109 @@
             </div>
         </div>
 
-        <!-- Save/Load Modal -->
-        <div id="save-load-modal" data-player-role="saveload"
-            style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.9); z-index: 300; flex-direction: column; align-items: center; justify-content: center; color: white;">
-            <h2 id="save-load-title" data-player-role="saveload-title" data-i18n="selectSlot" style="margin-bottom: 20px;">Select Slot</h2>
-            <div id="slots-container" data-player-role="saveload-slots"
-                style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; max-width: 900px; width: 90%;">
-            </div>
-            <button id="close-save-load-modal" data-player-role="saveload-close" class="menu-button" data-i18n="cancel" style="margin-top: 30px;">Cancel</button>
+        <!-- Save/Load Modal.
+             Tata letaknya (grid slot, batas tinggi, scroll) hidup di
+             css/ui-panels.css, bukan lagi di atribut style: gaya inline tak bisa
+             ditimpa theme.css kreator tanpa !important. -->
+        <div id="save-load-modal" data-player-role="saveload">
+            <h2 id="save-load-title" data-player-role="saveload-title" data-i18n="selectSlot">Select Slot</h2>
+            <div id="slots-container" data-player-role="saveload-slots"></div>
+            <button id="close-save-load-modal" data-player-role="saveload-close" class="menu-button" data-i18n="cancel">Cancel</button>
         </div>
 
-        <!-- Settings Modal -->
+        <!-- Settings Modal.
+             Isinya kartu, dan kartunya ditata grid yang jumlah kolomnya mengikuti
+             lebar jendela (.settings-body di css/ui-panels.css). Menambah bagian
+             baru cukup menambah satu <section class="settings-card">; tidak ada
+             breakpoint yang ikut harus disunting. -->
         <div id="settings-modal" data-player-role="settings">
             <div class="settings-container">
                 <h2 class="settings-title" data-i18n="settingsTitle">⚙️ Pengaturan</h2>
 
-                <div class="settings-section-title" data-i18n="sectionAudio">🔊 Audio</div>
+                <div class="settings-body">
 
-                <div class="settings-group">
-                    <div class="settings-label">
-                        <span data-i18n="volumeBgm">Volume BGM</span>
-                        <span class="volume-value" id="bgm-volume-display" data-player-role="bgm-display">80%</span>
-                    </div>
-                    <input type="range" id="setting-bgm-volume" data-player-role="set-bgm" class="settings-slider bgm-slider" min="0" max="100"
-                        value="80">
+                    <section class="settings-card">
+                        <div class="settings-section-title" data-i18n="sectionAudio">🔊 Audio</div>
+
+                        <div class="settings-group">
+                            <div class="settings-label">
+                                <span data-i18n="volumeBgm">Volume BGM</span>
+                                <span class="volume-value" id="bgm-volume-display" data-player-role="bgm-display">80%</span>
+                            </div>
+                            <input type="range" id="setting-bgm-volume" data-player-role="set-bgm"
+                                class="settings-slider bgm-slider" min="0" max="100" value="80">
+                        </div>
+
+                        <div class="settings-group">
+                            <div class="settings-label">
+                                <span data-i18n="volumeVoice">Volume Voice</span>
+                                <span class="volume-value" id="voice-volume-display" data-player-role="voice-display">80%</span>
+                            </div>
+                            <input type="range" id="setting-voice-volume" data-player-role="set-voice"
+                                class="settings-slider voice-slider" min="0" max="100" value="80">
+                        </div>
+
+                        <div class="settings-group">
+                            <div class="settings-label">
+                                <span data-i18n="volumeSfx">Volume SFX</span>
+                                <span class="volume-value" id="sfx-volume-display" data-player-role="sfx-display">80%</span>
+                            </div>
+                            <input type="range" id="setting-sfx-volume" data-player-role="set-sfx"
+                                class="settings-slider sfx-slider" min="0" max="100" value="80">
+                        </div>
+                    </section>
+
+                    <section class="settings-card">
+                        <div class="settings-section-title" data-i18n="sectionText">📝 Teks</div>
+
+                        <div class="settings-group">
+                            <div class="settings-label">
+                                <span data-i18n="textSpeed">Kecepatan Teks</span>
+                                <span class="volume-value" id="text-speed-display" data-player-role="text-speed-display">45ms</span>
+                            </div>
+                            <input type="range" id="setting-text-speed" data-player-role="set-text-speed"
+                                class="settings-slider" min="10" max="100" value="45">
+                        </div>
+
+                        <div class="settings-group">
+                            <div class="settings-label">
+                                <span data-i18n="autoDelay">Jeda Auto Mode</span>
+                                <span class="volume-value" id="auto-delay-display" data-player-role="auto-delay-display">2.0s</span>
+                            </div>
+                            <input type="range" id="setting-auto-delay" data-player-role="set-auto-delay"
+                                class="settings-slider" min="500" max="5000" step="100" value="2000">
+                        </div>
+
+                        <div class="settings-group">
+                            <div class="settings-toggle-wrapper">
+                                <span class="settings-toggle-label" data-i18n="skipSeenOnly">Lewati hanya teks yang sudah dibaca</span>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="setting-skip-seen-only" data-player-role="set-skip-seen">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </section>
+
+                    <section class="settings-card">
+                        <div class="settings-section-title" data-i18n="sectionDisplay">🖥️ Tampilan</div>
+
+                        <div class="settings-group">
+                            <div class="settings-toggle-wrapper">
+                                <span class="settings-toggle-label" data-i18n="fullscreen">Mode Fullscreen</span>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="setting-fullscreen-toggle" data-player-role="set-fullscreen">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- Kartu "Papan Ketik" disisipkan runtime oleh renderKeyboardHelp()
+                         di js/ui-panels.js: daftarnya diturunkan dari binding yang
+                         BENAR-BENAR aktif, jadi custom player yang mengganti tombolnya
+                         tidak berakhir dengan daftar yang berbohong. -->
                 </div>
-
-                <div class="settings-group">
-                    <div class="settings-label">
-                        <span data-i18n="volumeVoice">Volume Voice</span>
-                        <span class="volume-value" id="voice-volume-display" data-player-role="voice-display">80%</span>
-                    </div>
-                    <input type="range" id="setting-voice-volume" data-player-role="set-voice" class="settings-slider voice-slider" min="0" max="100"
-                        value="80">
-                </div>
-
-                <div class="settings-group">
-                    <div class="settings-label">
-                        <span data-i18n="volumeSfx">Volume SFX</span>
-                        <span class="volume-value" id="sfx-volume-display" data-player-role="sfx-display">80%</span>
-                    </div>
-                    <input type="range" id="setting-sfx-volume" data-player-role="set-sfx" class="settings-slider sfx-slider" min="0" max="100"
-                        value="80">
-                </div>
-
-                <div class="settings-divider"></div>
-
-                <div class="settings-section-title" data-i18n="sectionDisplay">🖥️ Tampilan</div>
-
-                <div class="settings-group">
-                    <div class="settings-toggle-wrapper">
-                        <span class="settings-toggle-label" data-i18n="fullscreen">Mode Fullscreen</span>
-                        <label class="toggle-switch">
-                            <input type="checkbox" id="setting-fullscreen-toggle" data-player-role="set-fullscreen">
-                            <span class="toggle-slider"></span>
-                        </label>
-                    </div>
-                </div>
-
-                <div class="settings-divider"></div>
-
-                <div class="settings-section-title" data-i18n="sectionText">📝 Teks</div>
-
-                <div class="settings-group">
-                    <div class="settings-label">
-                        <span data-i18n="textSpeed">Kecepatan Teks</span>
-                        <span class="volume-value" id="text-speed-display" data-player-role="text-speed-display">45ms</span>
-                    </div>
-                    <input type="range" id="setting-text-speed" data-player-role="set-text-speed" class="settings-slider" min="10" max="100" value="45">
-                </div>
-
-                <div class="settings-group">
-                    <div class="settings-label">
-                        <span data-i18n="autoDelay">Jeda Auto Mode</span>
-                        <span class="volume-value" id="auto-delay-display" data-player-role="auto-delay-display">2.0s</span>
-                    </div>
-                    <input type="range" id="setting-auto-delay" data-player-role="set-auto-delay" class="settings-slider" min="500" max="5000" step="100" value="2000">
-                </div>
-
-                <div class="settings-divider"></div>
 
                 <div class="settings-buttons">
                     <button id="close-settings-modal" data-player-role="settings-close" class="settings-btn close-btn" data-i18n="close">Tutup</button>
@@ -290,11 +315,18 @@
     </div>
 
     <!-- JS Modules — urutan load penting! -->
-    <!-- 1. Core: Bus, Registry, State -->
+    <!-- 0. Transport ke engine: ipcRenderer di dokumen ber-Node, operasi bernama di
+         player global terisolasi. Wajib paling awal: modul lain mengambil
+         transportnya dari sini. -->
+    <script src="js/engine-port.js"></script>
+    <!-- 1. Core: Bus, Registry, State, Lifecycle -->
     <script src="js/engine-bus.js"></script>
     <script src="js/registry.js"></script>
     <script src="js/i18n.js"></script>
     <script src="js/state.js"></script>
+    <!-- Epoch entri & pembatalan pekerjaan tertunda. Wajib sebelum modul mana pun
+         yang menjadwalkan timer, karena semuanya mendaftarkan pekerjaannya ke sini. -->
+    <script src="js/lifecycle.js"></script>
 
     <!-- Command bawaan Story->Hub (set_hub_flag) -->
     <script src="js/hub-bridge-commands.js"></script>
@@ -310,6 +342,7 @@
     <!-- 3. Controllers: Display, Input, Debug HUD, Effects, UI Panels -->
     <script src="js/display-controller.js"></script>
     <script src="js/input-controller.js"></script>
+    <script src="js/skip-controller.js"></script>
     <script src="js/debug-hud.js"></script>
     <script src="js/effects.js"></script>
     <script src="js/ui-panels.js"></script>
@@ -323,7 +356,10 @@
          murni DOM. Custom player mendapat bridge ini lewat injeksi terpisah (core.js). -->
     <script src="js/vn-player-api.js"></script>
 
-    <!-- 5. Extension Loader (CSS cascade + JS extensions) -->
+    <!-- 5. Extension Loader (CSS cascade + JS extensions). Format state extension
+         (VN-06 B) wajib lebih dulu: loader memakainya saat define({ state }). Shim
+         mengambil daftar script ini apa adanya, jadi urutannya ikut ke sana. -->
+    <script src="js/extension-state.js"></script>
     <script src="js/extension-loader.js"></script>
 
     <!-- 6. Bootstrap (harus terakhir) -->

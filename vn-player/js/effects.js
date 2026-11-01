@@ -9,7 +9,9 @@
  */
 
 const VNEffects = (() => {
-    const { ipcRenderer } = require('electron');
+    // `ctx.ipcRenderer` handler efek ikut transport ini: di player terisolasi itu
+    // adapter tertutup engine-port.js, bukan ipcRenderer.
+    const { ipcRenderer } = (typeof VNEnginePort !== 'undefined') ? VNEnginePort : require('electron');
     const { dom, state } = VNState;
 
     // ========================================================================
@@ -166,6 +168,13 @@ const VNEffects = (() => {
      * Lalu handler spesifik dipanggil dari registry.
      */
     function executeSpecialEvent(eventData) {
+        runSpecialEvent(eventData, VNLifecycle.epoch());
+    }
+
+    // `entryEpoch` milik entri yang MEMINTA efeknya, dibawa melewati delay. Efek
+    // ber-delay yang baru menyala sesudah entri berganti tetap boleh tampil dan
+    // tetap dibersihkan, tapi auto-continue-nya bukan lagi hak entri yang sekarang.
+    function runSpecialEvent(eventData, entryEpoch) {
         if (!eventData) return;
         // Bentuk string ("glitch_screen") didukung sebagai shorthand — diperlakukan
         // sama seperti { type: "glitch_screen" }. Lihat docs/panduan-membuat-novel.md §5.7.
@@ -177,7 +186,7 @@ const VNEffects = (() => {
         if (delay && delay > 0) {
             console.log(`[Special Event] Ditunda ${delay}ms`);
             updateHUDPending(eventData, delay);
-            setTimeout(() => executeSpecialEvent({ ...eventData, delay: 0 }), delay);
+            setTimeout(() => runSpecialEvent({ ...eventData, delay: 0 }, entryEpoch), delay);
             return;
         }
 
@@ -198,22 +207,29 @@ const VNEffects = (() => {
         const gc = dom.gameContainer;
         gc.style.transition = 'none';
 
-        // Lookup handler dari registry
+        // Lookup handler dari registry. Handler yang gagal cuma kehilangan efek
+        // visualnya sendiri: dulu throw-nya lolos ke sini, sehingga pembersih di
+        // bawah tak pernah dijadwalkan (blocking menyala selamanya, auto-continue
+        // tak pernah datang) dan sisa render baris pemanggilnya ikut terpotong.
         const handler = VNRegistry.get('effect', eventType);
         if (handler) {
             const ctx = { eventData, duration, intensity, gc, dom, state, ipcRenderer };
-            handler(ctx);
+            VNRegistry.callHandler('effect', eventType, handler, [ctx]);
         } else {
             console.warn(`[VNEffects] Effect '${eventType}' tidak terdaftar di VNRegistry! Skip.`);
         }
 
-        // Cleanup & Auto Continue
+        // Cleanup & Auto Continue. Pembersihan dan pelepasan blocking selalu jalan,
+        // apa pun yang terjadi pada entrinya; kalau tidak, input terkunci selamanya.
+        // Auto-continue cuma untuk entri yang memintanya dan cuma bila belum ada
+        // pihak lain yang meminta baris berikutnya untuk entri itu.
         setTimeout(() => {
             gc.style.filter = 'none';
             gc.style.transform = 'none';
             if (shouldBlock) state.isEventBlocking = false;
-            if (autoContinue !== false && typeof autoContinue === 'boolean') {
-                ipcRenderer.send('vn-engine:request-next-line');
+            if (autoContinue !== false && typeof autoContinue === 'boolean' &&
+                VNLifecycle.isCurrent(entryEpoch) && VNLifecycle.claimAdvance()) {
+                ipcRenderer.send('vn-engine:request-next-line', ...VNLifecycle.sessionArgs());
             }
         }, duration);
     }

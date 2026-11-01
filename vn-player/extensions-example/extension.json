@@ -10,16 +10,22 @@
     "main": "custom-effect.js",
     "files": [
         "fade-red.js",
-        "settings-hook.js"
+        "settings-hook.js",
+        "lifecycle-example.js"
     ],
 
     "permissions": [
         "effect",
         "transition",
+        "command",
         "hook",
         "dom",
         "audio",
         "storage"
+    ],
+
+    "commands": [
+        "contoh_salam"
     ],
 
     "effects": [
@@ -32,6 +38,7 @@
 
     "hooks": [
         "player:settings-render",
-        "player:before-dialogue"
+        "player:before-dialogue",
+        "player:after-dialogue"
     ]
 }

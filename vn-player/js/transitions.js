@@ -264,6 +264,20 @@
         runCombinedFade('white', 'black', renderCb, sfx, vol, doneCb);
     });
 
-    // Ekspos untuk input-controller (fade berantai) & custom player.
-    window.VNTransitions = { runCombinedFade };
+    // Overlay transisi kembali ke keadaan diam. Dipakai fallback pemanggil saat
+    // handler transisi gagal di tengah jalan: timer pembersih milik handler itu
+    // mungkin tak pernah terpasang, dan tanpa ini layar tinggal gelap.
+    function clearOverlay() {
+        const overlay = dom.transitionOverlay;
+        if (!overlay) return;
+        overlay.style.animation = '';
+        overlay.style.transition = '';
+        overlay.style.transform = '';
+        overlay.style.backgroundColor = '';
+        overlay.style.opacity = '0';
+    }
+
+    // Ekspos untuk input-controller (fade berantai), fallback transisi yang gagal,
+    // dan custom player.
+    window.VNTransitions = { runCombinedFade, clearOverlay };
 })();

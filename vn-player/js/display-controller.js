@@ -5,7 +5,9 @@
  */
 
 const VNDisplay = (() => {
-    const { ipcRenderer } = require('electron');
+    // Transport dari engine-port.js; di player terisolasi `api.ipc` command di bawah
+    // ikut membungkus adapter tertutup itu, bukan ipcRenderer.
+    const { ipcRenderer } = (typeof VNEnginePort !== 'undefined') ? VNEnginePort : require('electron');
     const { dom, state } = VNState;
 
     /**
@@ -141,7 +143,7 @@ const VNDisplay = (() => {
         dom.textScreenOverlay.style.display = 'flex';
 
         if (state.isAutoMode) {
-            state.autoModeTimeout = setTimeout(() => {
+            VNLifecycle.afterAwake(() => {
                 // JANGAN sembunyikan overlay di sini — itu membuka celah (durasi
                 // satu round-trip IPC + separuh transisi masuk entri berikutnya)
                 // di mana layar di baliknya (background/sprite) sempat terlihat
@@ -149,8 +151,8 @@ const VNDisplay = (() => {
                 // lagi. renderContent() sudah menyembunyikan overlay ini sendiri
                 // (baris atas fungsi), TEPAT saat digerbang oleh transisi entri
                 // berikutnya — biarkan itu satu-satunya yang menyembunyikan.
-                ipcRenderer.send('vn-engine:request-next-line');
-            }, parseInt(duration) || 3000);
+                if (VNLifecycle.claimAdvance()) ipcRenderer.send('vn-engine:request-next-line', ...VNLifecycle.sessionArgs());
+            }, parseInt(duration) || 3000, 'auto');
         }
     }
 
@@ -160,11 +162,10 @@ const VNDisplay = (() => {
     // keluar dari player). Lihat startChoiceTimer/cancelChoiceTimer.
     let _choiceTimer = null;
 
-    /** Batalkan timer QTE yang sedang berjalan (jika ada) + bersihkan listener. */
+    /** Batalkan timer QTE yang sedang berjalan (jika ada). */
     function cancelChoiceTimer() {
         if (!_choiceTimer) return;
         if (_choiceTimer.rafId) cancelAnimationFrame(_choiceTimer.rafId);
-        document.removeEventListener('visibilitychange', _choiceTimer.onVisibility);
         _choiceTimer = null;
     }
 
@@ -174,34 +175,30 @@ const VNDisplay = (() => {
      * @param {number} limitMs    durasi total (ms)
      * @param {Function} onExpire dipanggil sekali saat waktu habis
      *
-     * Memakai performance.now() + rAF (bukan CSS transition + setTimeout) supaya
-     * bisa DIJEDA saat window disembunyikan/kehilangan fokus — membuka menu
-     * Settings/Backlog di tengah QTE tidak lagi "membakar" waktu pemain secara
-     * tidak adil. Saat document.hidden, startTime digeser maju sebesar durasi
-     * jeda sehingga sisa waktu tidak berubah.
+     * Memakai performance.now() + rAF, bukan CSS transition + setTimeout, supaya
+     * bisa DIJEDA. Hitung mundur yang tetap berjalan di balik panel Pengaturan
+     * yang terbuka membakar waktu pemain persis saat ia tidak sedang bermain.
+     *
+     * Waktu jeda tidak dipotong dari `startTime` lewat pendengar kejadian,
+     * melainkan dikurangkan dari akumulasi milik VNLifecycle. Alasannya rAF
+     * BERHENTI TOTAL selagi dokumen tersembunyi: penghitung yang menunggu frame
+     * berikutnya untuk mencatat awal jeda tak akan pernah dapat frame itu, dan
+     * sepuluh detik jendela yang diminimalkan masuk utuh ke hitungan pemain.
      */
     function startChoiceTimer(bar, limitMs, onExpire) {
         cancelChoiceTimer();
-        const timer = { rafId: null, expired: false, onVisibility: null };
+        const timer = { rafId: null, expired: false };
         _choiceTimer = timer;
 
-        let startTime = performance.now();
-        let hiddenAt = 0;
-
-        timer.onVisibility = function () {
-            if (document.hidden) {
-                hiddenAt = performance.now();
-            } else if (hiddenAt) {
-                startTime += (performance.now() - hiddenAt); // geser maju = jeda
-                hiddenAt = 0;
-            }
-        };
-        document.addEventListener('visibilitychange', timer.onVisibility);
+        const startTime = performance.now();
+        const jedaAwal = VNLifecycle.pausedElapsed();
 
         const tick = function (now) {
             if (timer !== _choiceTimer || timer.expired) return;
-            if (document.hidden) { timer.rafId = requestAnimationFrame(tick); return; }
-            const elapsed = now - startTime;
+            // Selagi dijeda barnya memang tidak bergerak, dan yang lebih penting:
+            // tidak ada jalan sama sekali menuju kedaluwarsa dari sini.
+            if (VNLifecycle.isPaused()) { timer.rafId = requestAnimationFrame(tick); return; }
+            const elapsed = (now - startTime) - (VNLifecycle.pausedElapsed() - jedaAwal);
             const remaining = Math.max(0, limitMs - elapsed);
             const frac = remaining / limitMs;
             if (bar) {
@@ -222,7 +219,7 @@ const VNDisplay = (() => {
     /** Tampilkan pilihan (choice buttons). Mendukung QTE bila data.timeLimit diisi. */
     function displayChoices(choices, entry) {
         cancelChoiceTimer();
-        dom.gameContainer.removeEventListener('click', VNInput.handleGameContainerClick);
+        VNInput.setStageClickEnabled(false);
         dom.makeChoiceContainer.innerHTML = "";
         dom.makeChoiceContainer.classList.remove('timed');
 
@@ -241,12 +238,12 @@ const VNDisplay = (() => {
                 optionIndex
             };
             if (state.isLabelPreviewMode) {
-                ipcRenderer.send('vn-engine:preview-label-choice-made', intent);
+                ipcRenderer.send('vn-engine:preview-label-choice-made', intent, ...VNLifecycle.sessionArgs());
             } else {
-                ipcRenderer.send('vn-engine:choice-made', intent);
+                ipcRenderer.send('vn-engine:choice-made', intent, ...VNLifecycle.sessionArgs());
             }
             dom.makeChoiceContainer.classList.remove('visible', 'timed');
-            dom.gameContainer.addEventListener('click', VNInput.handleGameContainerClick);
+            VNInput.setStageClickEnabled(true);
         };
 
         const buttons = [];
@@ -293,16 +290,29 @@ const VNDisplay = (() => {
                 timeoutEntry.button.classList.add('timed-out');
                 buttons.forEach(b => { if (b !== timeoutEntry) b.button.classList.add('dimmed'); });
                 // Jeda kecil agar pemain melihat opsi mana yang terpilih otomatis.
-                setTimeout(() => commitChoice(timeoutEntry.optionIndex), 420);
+                //
+                // `afterAwake`, bukan `after`, dan bedanya bukan detail. Hitung
+                // mundurnya sendiri sudah berhenti saat panel dibuka, tapi kalau
+                // pemain membuka backlog TEPAT di 420 ms ini, komitnya tetap
+                // terkirim di balik panel: pilihan yang menentukan cabang cerita
+                // diambil tanpa ia melihatnya. Sisa reveal-nya dilanjutkan setelah
+                // panelnya ditutup, jadi kelanjutannya tidak hilang, cuma ditahan.
+                //
+                // Pembatalan saat baris berganti tetap berlaku (rollback, muat
+                // save, command yang memaksa maju): pilihan untuk baris yang sudah
+                // tidak ada di layar tidak boleh dikirim.
+                VNLifecycle.afterAwake(() => commitChoice(timeoutEntry.optionIndex), 420);
             });
         }
 
         dom.makeChoiceContainer.classList.add('visible');
+        // Sorot opsi pertama supaya panah dan Enter punya titik mulai yang terlihat.
+        VNInput.onChoicesShown();
     }
 
     /** Tampilkan input teks bebas (choice.inputType === 'text') — mis. nama pemain. */
     function displayTextInput(data) {
-        dom.gameContainer.removeEventListener('click', VNInput.handleGameContainerClick);
+        VNInput.setStageClickEnabled(false);
         dom.makeChoiceContainer.innerHTML = "";
         dom.makeChoiceContainer.classList.add('text-input-mode');
 
@@ -326,7 +336,7 @@ const VNDisplay = (() => {
 
         const finish = () => {
             dom.makeChoiceContainer.classList.remove('visible', 'text-input-mode');
-            dom.gameContainer.addEventListener('click', VNInput.handleGameContainerClick);
+            VNInput.setStageClickEnabled(true);
         };
         form.addEventListener('submit', (event) => {
             event.preventDefault();
@@ -417,6 +427,23 @@ const VNDisplay = (() => {
 
         // Custom Command Execution (Fase 4C → Fase 6: VNAPI)
         if (data.type === 'custom' && data.command) {
+            // Selama command berjalan, panggung BERHENTI menerima klik-maju.
+            //
+            // Kontraknya jelas: command yang memanggil request-next-line, bukan
+            // pemain. Tapi handler update-display menyalakan klik panggung untuk
+            // SETIAP payload, termasuk payload custom, jadi selama command jalan
+            // ada dua pihak yang sama-sama berhak memajukan cerita. Gejalanya
+            // persis seperti yang dilaporkan: kartu judul tampil dua detik, pemain
+            // mengklik beberapa kali karena mengira harus diklik, tiap klik maju
+            // satu baris, lalu timer kartu judul menambah satu lagi. Entri
+            // sesudahnya (dalam laporan itu: kotak isian nama) terlewat tanpa
+            // pernah tampil.
+            //
+            // Command interaktif tak dirugikan: kartu judul mode "tunggu klik" dan
+            // galeri memasang listener sendiri di elemen scene-nya masing-masing.
+            // Klik panggung dinyalakan lagi oleh update-display berikutnya.
+            VNInput.setStageClickEnabled(false);
+
             const handler = VNRegistry.get('command', data.command);
             if (handler) {
                 console.log(`[VNDisplay] Mengeksekusi custom command: ${data.command}`);
@@ -424,14 +451,99 @@ const VNDisplay = (() => {
                 // Watchdog: kontrak command custom mewajibkan handler memanggil
                 // 'vn-engine:request-next-line' SENDIRI (termasuk di semua jalur error).
                 // Kalau lupa, cerita macet permanen tanpa pesan/timeout/recovery apa pun.
-                // Proxy tipis di sini HANYA mengobservasi channel ini — semua channel lain
-                // diteruskan apa adanya, bukan monkey-patch global ipcRenderer.
+                // Proxy tipis di sini cuma menjaga kanal yang memang menggerakkan
+                // cerita: yang lain diteruskan apa adanya, bukan monkey-patch global
+                // ipcRenderer. Hak maju dijaga pada satu kanal ini saja; identitas
+                // sesi ikut dititipkan pada daftar kanal di bawah.
+                //
+                // Dua hal yang dijaganya, dan keduanya berakhir sama: satu baris dialog
+                // terlewat tanpa pernah tampil.
+                //
+                // Pertama, HAK YANG KEDALUWARSA. Membatalkan watchdog milik command lama
+                // tidak mencabut hak command itu sendiri. Command lambat yang menyimpan
+                // `api.ipc`, lewat watchdog, lalu selesai setelah pemain terlanjur maju
+                // sendiri akan mengirim next untuk baris yang bukan miliknya lagi.
+                //
+                // Kedua, KIRIMAN GANDA. Kontraknya satu command satu kelanjutan; dua
+                // kiriman memajukan dua baris sekaligus.
+                //
+                // Batasnya jujur: ini gerbang pada API yang engine sediakan, bukan
+                // sandbox. Command yang me-`require('electron')` sendiri tetap lewat.
+                // Kontrak trust penuh milik VN-06.
+                // Ketiga, SESI YANG SUDAH BERGANTI. Epoch cuma tahu batas baris di
+                // dalam dokumen ini, dan ada jendela yang tidak dijaganya sama
+                // sekali: main sudah menghentikan sesi lama lalu memulai sesi baru,
+                // tapi payload pertama sesi baru belum sampai ke renderer. Selama
+                // jendela itu epoch command lama masih current, nomor webview-nya
+                // sama persis, dan next-nya diterima sebagai kelanjutan sesi BARU.
+                //
+                // Karena itu tokennya ditangkap DI SINI, saat API-nya dibuat, lalu
+                // dibawa apa adanya sampai command benar-benar memakainya. Menanyakan
+                // token terbaru ke VNLifecycle saat command lama akhirnya selesai
+                // justru menyamarkan hasil sesi lama sebagai hasil sesi sekarang:
+                // itu bukan penjaga, itu stempel palsu.
+                const epochCommand = VNLifecycle.epoch();
+                const commandToken = VNLifecycle.sessionToken();
+                const commandEnvelope = commandToken ? [{ sessionToken: commandToken }] : [];
+
+                // Kanal yang handler-nya di main membaca amplop sesi pada argumen
+                // TERAKHIR. Daftarnya kontrak dengan ipc-handlers.js dan
+                // preview-manager.js; kanal di luar daftar diteruskan apa adanya
+                // supaya bentuk kirimannya tidak berubah bagi pemanggil lama.
+                const ENVELOPE_CHANNELS = [
+                    'vn-engine:request-next-line',
+                    'vn-engine:request-prev-line',
+                    'vn-engine:transition-done',
+                    'vn-engine:choice-made',
+                    'vn-engine:text-input-submitted',
+                    'vn-engine:preview-label-next',
+                    'vn-engine:preview-label-choice-made'
+                ];
+
+                // Handler yang menerima tokennya DI DALAM payload, bukan sebagai
+                // argumen tambahan: bentuknya sudah satu objek opsi sejak awal.
+                function _withSessionToken(payload) {
+                    if (!commandToken) return payload;
+                    return Object.assign({}, payload || {}, { sessionToken: commandToken });
+                }
+
                 let _nextLineRequested = false;
                 const ipcProxy = new Proxy(ipcRenderer, {
                     get(target, prop) {
+                        if (prop === 'invoke') {
+                            // `set-variable` menaruh hasil command ke variabel cerita
+                            // HIDUP. Tanpa token, hasil minigame milik sesi yang sudah
+                            // ditutup mendarat di sesi yang sedang berjalan, dan epoch
+                            // tidak menjaga jalur ini sama sekali.
+                            return function (channel, ...args) {
+                                if (channel === 'vn-engine:set-variable') {
+                                    return target.invoke(channel, _withSessionToken(args[0]));
+                                }
+                                return target.invoke(channel, ...args);
+                            };
+                        }
                         if (prop === 'send') {
                             return function(channel, ...args) {
-                                if (channel === 'vn-engine:request-next-line') _nextLineRequested = true;
+                                if (channel === 'vn-engine:request-next-line') {
+                                    if (!VNLifecycle.isCurrent(epochCommand)) {
+                                        console.warn(`[VNDisplay] Command '${data.command}' meminta baris berikutnya ` +
+                                            `sesudah barisnya berganti. Diabaikan: cerita sudah bergerak tanpa dia.`);
+                                        return undefined;
+                                    }
+                                    // Hak yang SAMA dengan klik, auto, dan skip.
+                                    // Penghitung lokal kedua di sini cuma menutup
+                                    // separuhnya: ia tak tahu apa-apa soal klik
+                                    // pemain yang mendahului command-nya.
+                                    if (!VNLifecycle.claimAdvance()) {
+                                        console.warn(`[VNDisplay] Command '${data.command}' meminta baris berikutnya ` +
+                                            `padahal sudah ada permintaan yang menunggu balasan. Diabaikan supaya tidak ada baris terlompati.`);
+                                        return undefined;
+                                    }
+                                    _nextLineRequested = true;
+                                }
+                                if (ENVELOPE_CHANNELS.indexOf(channel) >= 0) {
+                                    return target.send(channel, ...args, ...commandEnvelope);
+                                }
                                 return target.send(channel, ...args);
                             };
                         }
@@ -441,7 +553,7 @@ const VNDisplay = (() => {
                 });
 
                 // Command INTERAKTIF (minigame, teka-teki) sah menunggu input pemain
-                // jauh lebih lama dari 8 dtk — watchdog di bawah akan salah-alarm.
+                // jauh lebih lama dari 8 dtk, dan watchdog akan salah-alarm.
                 // Handler memanggil `vnapi.markInteractive()` untuk menyatakan "aku
                 // yang mengurus lanjutnya; jangan awasi durasi". Kontrak tetap: ia
                 // WAJIB memanggil request-next-line saat pemain menuntaskan interaksi.
@@ -459,10 +571,25 @@ const VNDisplay = (() => {
                     markInteractive: () => { _interactive = true; }
                 };
 
-                handler(data, vnapi);
-
+                // Watchdog dipasang SEBELUM handler dijalankan, dan itu urutan yang
+                // tidak boleh ditukar balik. Dulu ia dipasang sesudah, sehingga
+                // handler yang throw sinkron melompatinya sama sekali: klik panggung
+                // tetap mati (dimatikan beberapa baris di atas), tak ada watchdog,
+                // tak ada pesan. Permainan benar-benar terkunci, dan justru pada
+                // command yang gagal itulah penjaganya paling dibutuhkan.
+                // `afterAwake`: yang diukur WAKTU AKTIF, bukan waktu yang lewat.
+                // Pemain yang membuka backlog sepuluh detik di tengah command yang
+                // sehat-sehat saja akan membuat watchdog menuduhnya macet, membuka
+                // lagi klik panggung yang sedang sengaja dikunci command itu, dan
+                // menampilkan toast yang salah. Delapan detiknya sekarang berhenti
+                // ikut berhenti: tiga detik terpakai, jeda berapa lama pun, lalu
+                // lanjut dengan sisa lima detik.
+                //
+                // Yang dijeda HANYA timer penilaian ini. Pekerjaan command-nya
+                // sendiri tetap berjalan; engine tak punya cara menghentikannya,
+                // dan berpura-pura punya justru menyesatkan.
                 const WATCHDOG_MS = 8000;
-                setTimeout(() => {
+                VNLifecycle.afterAwake(() => {
                     if (_nextLineRequested || _interactive) return;
                     console.error(
                         `[VNDisplay] ⚠️ WATCHDOG: Custom command '${data.command}' belum memanggil ` +
@@ -471,16 +598,55 @@ const VNDisplay = (() => {
                         `di semua jalur, termasuk error). Jalankan window.__vnForceNextLine() di console ini ` +
                         `untuk memaksa lanjut, atau perbaiki command '${data.command}'.`
                     );
-                    window.__vnForceNextLine = () => ipcRenderer.send('vn-engine:request-next-line');
+                    window.__vnForceNextLine = () => ipcRenderer.send('vn-engine:request-next-line', ...VNLifecycle.sessionArgs());
+                    // Kembalikan klik panggung. Watchdog sudah menyimpulkan command
+                    // ini tidak akan memanggil request-next-line sendiri, dan tanpa
+                    // ini pemain benar-benar terkurung: klik dimatikan di atas justru
+                    // supaya command yang BENAR tidak ditembus, bukan supaya command
+                    // yang rusak mengunci permainan.
+                    VNInput.setStageClickEnabled(true);
                     VNState.showToast(`⚠️ Command '${data.command}' tampak macet (tak lanjut ${WATCHDOG_MS / 1000}s). Lihat console.`, 'error', 6000);
                 }, WATCHDOG_MS);
+
+                // Satu jalur error untuk gagal sinkron maupun gagal async.
+                //
+                // Sengaja TIDAK mengirim request-next-line dari sini. Handler yang gagal
+                // di tengah jalan bisa saja sudah mengirimnya lebih dulu, dan permintaan
+                // kedua akan melompati satu baris tanpa pernah tampil. Yang dikembalikan
+                // cuma kemudinya: klik panggung menyala lagi supaya pemain bisa maju
+                // sendiri, dan watchdog tetap berjalan sebagai jaring terakhir.
+                //
+                // Digerbang epoch karena kegagalan bisa datang jauh belakangan. Command
+                // yang menolak janjinya sesudah pemain terlanjur maju tidak boleh
+                // menyalakan klik panggung di baris baru: baris itu mungkin sedang
+                // sengaja mengunci panggung untuk command-nya sendiri.
+                const gagalCommand = VNLifecycle.guard((e) => {
+                    console.error(`[VNDisplay] Command custom '${data.command}' gagal:`, e);
+                    VNState.showToast(`Command '${data.command}' gagal dijalankan. Lihat console.`, 'error', 6000);
+                    VNInput.setStageClickEnabled(true);
+                });
+
+                let hasil;
+                try {
+                    hasil = handler(data, vnapi);
+                } catch (e) {
+                    gagalCommand(e);
+                }
+                // Handler async yang menolak dulu hilang tanpa jejak: try/catch cuma
+                // menangkap throw sinkron, dan nilai baliknya tak pernah dilihat siapa
+                // pun. Paling parah pada command yang sudah memanggil markInteractive(),
+                // karena di sana watchdog memang sengaja diam. Yang tertinggal panggung
+                // terkunci tanpa satu pun pesan, dan tak ada apa pun yang akan datang.
+                if (hasil && typeof hasil.then === 'function') {
+                    Promise.resolve(hasil).catch(gagalCommand);
+                }
 
                 // Jika command tidak punya teks dialog, dan bukan tipe yang nunggu interaksi lama,
                 // engine biasanya butuh dipancing lanjut kecuali di-handle di dalam command.
                 // Tapi kita serahkan ke kreator plugin untuk memanggil nextLine jika butuh.
             } else {
                 console.warn(`[VNDisplay] Custom command '${data.command}' tidak terdaftar di VNRegistry! skip...`);
-                ipcRenderer.send('vn-engine:request-next-line');
+                if (VNLifecycle.claimAdvance()) ipcRenderer.send('vn-engine:request-next-line', ...VNLifecycle.sessionArgs());
             }
         }
 
@@ -536,15 +702,19 @@ const VNDisplay = (() => {
             }
         }
 
+        // Skip: dijadwalkan di sini, sesudah seluruh isi baris terpasang, supaya
+        // keputusan "lanjut atau berhenti" dibaca dari layar yang sudah jadi
+        // (pilihan sudah tampil, scene sudah menyala) dan bukan ditebak dari
+        // payload mentah. Lihat skip-controller.js.
+        if (typeof VNSkip !== 'undefined') VNSkip.afterRender(data);
+
         // Auto mode scheduling
         if (state.isAutoMode && data.duration && data.sceneType !== 'text_screen' && !dom.makeChoiceContainer.classList.contains('visible')) {
             const autoDuration = parseInt(data.duration, 10);
-            clearTimeout(state.autoModeTimeout);
-            state.autoModeTimeout = setTimeout(() => {
-                if (state.isAutoMode) {
-                    ipcRenderer.send('vn-engine:request-next-line');
-                }
-            }, autoDuration);
+            VNLifecycle.afterAwake(() => {
+                if (!state.isAutoMode) return;
+                if (VNLifecycle.claimAdvance()) ipcRenderer.send('vn-engine:request-next-line', ...VNLifecycle.sessionArgs());
+            }, autoDuration, 'auto');
         }
     }
 

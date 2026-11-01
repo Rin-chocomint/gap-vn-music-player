@@ -130,19 +130,37 @@
     transform: scale(var(--vn-choice-hover-scale));
 }
 
-/* === SETTINGS MODAL === */
+/* === SETTINGS MODAL ===
+ *
+ * Tiga lapis, dan pembagian tugasnya yang penting:
+ *
+ *   #settings-modal    lapisan gelap selayar penuh, memegang PADDING tepi
+ *   .settings-container kotaknya, tingginya dibatasi ruang yang tersisa
+ *   .settings-body     satu-satunya yang boleh scroll
+ *
+ * Dulu tak ada satu pun batas tinggi di rantai ini. Selama isinya cuma tiga
+ * slider itu tak terasa, tapi begitu bertambah beberapa baris, kotaknya tumbuh
+ * melewati tepi atas DAN bawah layar sekaligus: judulnya terpotong di atas,
+ * tombol Simpan hilang di bawah, dan tak ada yang bisa di-scroll karena yang
+ * meluap adalah elemen ber-position fixed, bukan dokumennya.
+ *
+ * Kalau kelak menambah kartu baru, jangan menaruh max-height di .settings-card.
+ * Yang harus tetap jadi satu-satunya pembatas adalah .settings-body.
+ */
 #settings-modal {
     display: none;
     position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
+    inset: 0;
     background: var(--vn-settings-bg);
     z-index: 350;
     flex-direction: column;
     align-items: center;
     justify-content: center;
+    /* Padding di LAPISAN LUAR, bukan di kotaknya. Kotak yang memakai
+       max-height: 100% sambil membawa padding sendiri akan menempel persis ke
+       tepi jendela saat isinya panjang. */
+    padding: clamp(12px, 3vh, 40px) clamp(12px, 3vw, 48px);
+    box-sizing: border-box;
     color: var(--vn-settings-text);
     font-family: var(--vn-font-family);
     backdrop-filter: blur(5px);
@@ -151,24 +169,81 @@
 .settings-container {
     background: var(--vn-settings-container-bg);
     border-radius: 16px;
-    padding: 35px 45px;
-    min-width: 420px;
-    max-width: 500px;
+    padding: clamp(18px, 3vh, 32px) clamp(20px, 3vw, 40px);
+    /* Lebar mengikuti ruang yang ADA. `min-width: 420px` yang dulu dipakai
+       membuat modal ini lebih lebar daripada jendela sempit, dan sisi kanannya
+       terpotong tanpa cara apa pun untuk menggesernya. */
+    width: min(1080px, 100%);
+    max-height: 100%;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
     border: 1px solid var(--vn-settings-border);
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
 }
 
 .settings-title {
-    font-size: 1.6rem;
-    margin-bottom: 30px;
+    flex: none;
+    font-size: clamp(1.2rem, 2.6vh, 1.6rem);
+    margin: 0 0 clamp(14px, 2.4vh, 26px);
     text-align: center;
     color: var(--vn-settings-text);
     font-weight: 700;
     letter-spacing: 0.5px;
 }
 
+/* Jumlah kolomnya ditentukan LEBAR YANG ADA, bukan media query dengan ambang
+   yang harus ditebak: satu kolom di jendela sempit, dua sampai tiga di layar
+   lebar, tanpa satu pun breakpoint yang ikut harus disunting saat kartu
+   bertambah. */
+.settings-body {
+    flex: 1 1 auto;
+    /* WAJIB. Tanpa ini flex item menolak menyusut di bawah tinggi kontennya,
+       overflow-y di bawah tak pernah aktif, dan kotaknya meluap lagi persis
+       seperti sebelum perbaikan ini. */
+    min-height: 0;
+    overflow-y: auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: clamp(12px, 1.8vw, 20px);
+    align-content: start;
+    padding-right: 6px;
+}
+
+.settings-body::-webkit-scrollbar { width: 8px; }
+.settings-body::-webkit-scrollbar-track { background: transparent; }
+.settings-body::-webkit-scrollbar-thumb {
+    background: var(--vn-settings-border);
+    border-radius: 4px;
+}
+.settings-body::-webkit-scrollbar-thumb:hover { background: var(--vn-settings-text-muted); }
+
+.settings-card {
+    background: var(--vn-settings-card-bg);
+    border: 1px solid var(--vn-settings-border);
+    border-radius: 12px;
+    padding: clamp(14px, 2vh, 20px);
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
+}
+
+/* Referensi papan ketik selalu jadi baris penuh di bawah: isinya daftar panjang
+   yang, kalau dijejalkan ke satu kolom sempit, membuat seluruh baris kartu ikut
+   setinggi ia sendiri dan menyisakan ruang kosong di sebelahnya. */
+.settings-card[data-vn-keyboard-help] {
+    grid-column: 1 / -1;
+}
+
+.settings-card[data-vn-keyboard-help] .settings-group {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 4px clamp(14px, 2vw, 28px);
+}
+
 .settings-group {
-    margin-bottom: 25px;
+    margin-bottom: 0;
 }
 
 .settings-label {
@@ -236,10 +311,11 @@
 }
 
 .settings-buttons {
+    flex: none;
     display: flex;
     justify-content: center;
     gap: 15px;
-    margin-top: 30px;
+    margin-top: clamp(16px, 2.5vh, 28px);
 }
 
 .settings-btn {
@@ -341,9 +417,72 @@
     color: var(--vn-settings-text-muted);
     text-transform: uppercase;
     letter-spacing: 1.5px;
-    margin-bottom: 12px;
-    margin-top: 5px;
+    margin: 0;
     font-weight: 600;
+}
+
+/* === SAVE / LOAD MODAL ===
+ * Dipindah ke sini dari atribut style di player.html. Bukan sekadar kerapian:
+ * gaya inline tak bisa ditimpa theme.css kreator tanpa !important, dan modal ini
+ * punya penyakit yang sama dengan Pengaturan (nol batas tinggi) yang baru
+ * kelihatan setelah jumlah slotnya bertambah. */
+#save-load-modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.9);
+    z-index: 300;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: clamp(12px, 3vh, 40px) clamp(12px, 3vw, 48px);
+    box-sizing: border-box;
+    /* Putih tetap, BUKAN --vn-settings-text. Latar modal ini dipaku gelap dan
+       kartu slotnya digambar dengan warna gelap dari JS, jadi tema terang yang
+       menyetel teks jadi cokelat tua akan membuat seluruh isinya tak terbaca.
+       Kalau kelak modal ini ikut bertema, latar dan kartunya yang harus ikut
+       lebih dulu, bukan warna teksnya sendirian. */
+    color: #fff;
+    font-family: var(--vn-font-family);
+}
+
+#save-load-title {
+    flex: none;
+    margin: 0 0 clamp(12px, 2.4vh, 24px);
+    font-size: clamp(1.1rem, 2.4vh, 1.5rem);
+}
+
+#slots-container {
+    /* Tumbuh: TIDAK. Menyusut: boleh.
+       `flex: 1 1 auto` membuat daftar ini menelan seluruh tinggi sisa, dan tombol
+       Batal terlempar ke dasar layar berjauhan dari kartunya padahal ruangnya
+       masih longgar. Dengan grow 0, judul + kartu + tombol tetap satu kelompok
+       yang dipusatkan `justify-content: center` milik modal, dan shrink 1 tetap
+       menyalakan scroll begitu kartunya memang tak muat. */
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: clamp(12px, 1.6vw, 20px);
+    align-content: start;
+    width: 100%;
+    max-width: 1100px;
+    padding: 4px 6px 4px 4px;
+    box-sizing: border-box;
+}
+
+#slots-container::-webkit-scrollbar { width: 8px; }
+#slots-container::-webkit-scrollbar-track { background: transparent; }
+#slots-container::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.18);
+    border-radius: 4px;
+}
+#slots-container::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.3); }
+
+#close-save-load-modal {
+    flex: none;
+    margin-top: clamp(14px, 2.5vh, 28px);
 }
 
 /* === TOAST NOTIFICATIONS === */
@@ -379,3 +518,73 @@
 .vn-toast.success { background: rgba(40,160,80,0.92); }
 .vn-toast.error   { background: rgba(200,50,50,0.92); }
 .vn-toast.warn    { background: rgba(200,160,30,0.92); color: #222; }
+
+/* === STATUS BOOT EXTENSION ===
+ * Dibuat init.js saat boot chapter tertahan atau gagal. Di bawah toast (9999)
+ * supaya pesan lain tetap terbaca, di atas semua panel dan scene. Warnanya dipaku
+ * seperti modal save/load: layar ini harus tetap terbaca walau theme.css kreator
+ * yang justru bermasalah. */
+#vn-boot-status {
+    position: fixed;
+    inset: 0;
+    z-index: 9000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: clamp(12px, 3vh, 40px) clamp(12px, 3vw, 48px);
+    box-sizing: border-box;
+    background: rgba(0, 0, 0, 0.88);
+    color: #fff;
+    font-family: 'Segoe UI', sans-serif;
+}
+
+.vn-boot-panel {
+    width: 100%;
+    max-width: 640px;
+    max-height: 100%;
+    overflow-y: auto;
+}
+
+.vn-boot-panel h2 {
+    margin: 0 0 12px;
+    font-size: clamp(1.1rem, 2.4vh, 1.5rem);
+}
+
+.vn-boot-panel p {
+    margin: 0 0 12px;
+    line-height: 1.5;
+    opacity: 0.85;
+}
+
+.vn-boot-failures {
+    margin: 0 0 16px;
+    padding-left: 20px;
+    line-height: 1.5;
+    word-break: break-word;
+}
+
+.vn-boot-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin: 4px 0 12px;
+}
+
+.vn-boot-button {
+    padding: 10px 18px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+    font-size: 0.95rem;
+    cursor: pointer;
+}
+
+.vn-boot-button:hover,
+.vn-boot-button:focus-visible {
+    background: rgba(255, 255, 255, 0.18);
+}
+
+.vn-boot-note {
+    font-size: 0.85rem;
+}

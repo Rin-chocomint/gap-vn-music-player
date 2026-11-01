@@ -9,7 +9,10 @@
  *    { "type": "dialogue", "speaker": "...", "text": "...", 
  *      "specialEvent": { "type": "rainbow_flash", "duration": 2000, "intensity": 1.5 } }
  * 
- * Handler menerima ctx = { eventData, duration, intensity, gc, dom, state, ipcRenderer }
+ * Handler menerima ctx = { eventData, duration, intensity, gc, dom, state, ... }.
+ * Pemindai keamanan membaca komentar juga: menulis nama objek IPC renderer di
+ * berkas ini, walau cuma di komentar, membuat extension tanpa permission "ipc"
+ * diblokir dan chapter tidak mulai.
  * Dispatcher di VNEffects sudah handle delay, SFX, blocking, dan cleanup otomatis.
  */
 

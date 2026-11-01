@@ -17,7 +17,12 @@
  */
 
 const VNPlayer = (() => {
-    const { ipcRenderer } = require('electron');
+    // Custom player legacy menerima berkas ini lewat injeksi ke dokumen ber-Node
+    // tanpa engine-port.js, jadi require tetap jalur utamanya. Player global memuat
+    // port lebih dulu; di sana (termasuk yang terisolasi) cuma API scene/input/skip
+    // yang dipakai, dan metode IPC di bawah berhenti dini karena context custom
+    // player tidak pernah dikirim ke player global.
+    const { ipcRenderer } = (typeof VNEnginePort !== 'undefined') ? VNEnginePort : require('electron');
 
     // State internal — diisi saat engine mengirim player context
     let _storyTitle = '';
@@ -230,6 +235,76 @@ const VNPlayer = (() => {
                     .map((el) => el.getAttribute('data-player-scene'))
                     .filter((v) => v && v !== '__dynamic__');
             }
+        },
+
+        /**
+         * Papan ketik player. Custom player yang menangani tombolnya sendiri
+         * mematikan lapisan ini seluruhnya lewat `setEnabled(false)`, atau cukup
+         * melepas tombol yang ia butuhkan lewat `setBindings`.
+         *
+         * Nama AKSI yang jadi kontrak, bukan tombolnya: advance, skipHold, rollback,
+         * menu, backlog, toggleUI, choicePrev, choiceNext. Nilainya array
+         * `KeyboardEvent.key` (mis. `['Enter', ' ']`); array kosong mematikan satu
+         * aksi tanpa mengganggu yang lain.
+         *
+         *   VNPlayer.input.setBindings({ backlog: [], toggleUI: ['v'] });
+         *
+         * `skipHold` beda sendiri: ia TAHAN-tekan, bukan tekan-sekali, jadi tombol
+         * penggantinya juga akan bekerja sebagai tahanan (menyala saat ditekan,
+         * mati saat dilepas).
+         */
+        input: {
+            setEnabled(enabled) {
+                if (typeof VNInput === 'undefined') return false;
+                return VNInput.setKeyboardEnabled(enabled);
+            },
+            isEnabled() {
+                return (typeof VNInput !== 'undefined') ? VNInput.isKeyboardEnabled() : false;
+            },
+            getBindings() {
+                return (typeof VNInput !== 'undefined') ? VNInput.getBindings() : {};
+            },
+            setBindings(map) {
+                return (typeof VNInput !== 'undefined') ? VNInput.setBindings(map) : {};
+            },
+            resetBindings() {
+                return (typeof VNInput !== 'undefined') ? VNInput.resetBindings() : {};
+            },
+            /** Sembunyikan atau munculkan kotak dialog dan tombol (aksi tombol H). */
+            setUIHidden(hidden) {
+                if (typeof VNInput === 'undefined') return;
+                VNInput.setUIHidden(hidden);
+            },
+            isUIHidden() {
+                return (typeof VNInput !== 'undefined') ? VNInput.isUIHidden() : false;
+            },
+        },
+
+        /**
+         * Mode lewati teks. Custom player yang menggambar tombolnya sendiri cukup
+         * memanggil `toggle()` dari tombol itu; kelas `.active` tetap dipasang
+         * engine ke elemen ber-`data-player-role="btn-skip"` bila ada.
+         *
+         * `setAllowed(false)` adalah pintu yang sama yang dipakai
+         * `restrictions.skipMode` dari config novel, jadi memanggilnya berarti
+         * MENIMPA keputusan kreator. Untuk sekadar menghentikan skip yang sedang
+         * berjalan, pakai `stop()`.
+         */
+        skip: {
+            isActive() { return (typeof VNSkip !== 'undefined') ? VNSkip.isActive() : false; },
+            isAllowed() { return (typeof VNSkip !== 'undefined') ? VNSkip.isAllowed() : false; },
+            setAllowed(allowed) {
+                return (typeof VNSkip !== 'undefined') ? VNSkip.setAllowed(allowed) : false;
+            },
+            /** Nyalakan/matikan skip terkunci (perilaku tombol SKIP). */
+            setLatched(on) { if (typeof VNSkip !== 'undefined') VNSkip.setLatched(on); },
+            toggle() { return (typeof VNSkip !== 'undefined') ? VNSkip.toggle() : false; },
+            stop() { if (typeof VNSkip !== 'undefined') VNSkip.stop(); },
+            /** true = skip berhenti begitu bertemu teks yang belum pernah dibaca. */
+            isSeenOnly() { return (typeof VNSkip !== 'undefined') ? VNSkip.isSeenOnly() : false; },
+            setSeenOnly(on) {
+                return (typeof VNSkip !== 'undefined') ? VNSkip.setSeenOnly(on) : false;
+            },
         },
 
         /** State dari save yang dimuat (null jika mulai baru). */

@@ -155,6 +155,41 @@ const VNHub = (() => {
         });
     }
 
+    // ---- Penolakan muat dari hub ----
+    // loadGame() cuma mengirim permintaan. Kalau engine menolaknya (naskah chapter
+    // berubah, posisi save tidak terbukti, berkas rusak), alasannya datang lewat
+    // `vn-engine:load-error` ke halaman ini. Tanpa pendengar ini, pemain mengklik
+    // kartu slot dan tidak terjadi apa-apa sama sekali. Ini pesan untuk pemain,
+    // bukan overlay error kreator di atas, jadi tidak ikut setErrorOverlay(false).
+    // Tampil tanpa animasi rAF: jendela yang tidak dikomposit menahan frame, dan
+    // pesan yang tertahan transparan sama saja dengan tidak ada.
+    let _loadErrorEl = null;
+    let _loadErrorTimer = null;
+    ipcRenderer.on('vn-engine:load-error', (event, data) => {
+        const message = (data && (data.error || data.message)) || 'Save tidak dapat dimuat.';
+        try {
+            if (!_loadErrorEl || !_loadErrorEl.isConnected) {
+                _loadErrorEl = document.createElement('div');
+                _loadErrorEl.id = 'vnhub-load-error';
+                _loadErrorEl.setAttribute('role', 'alert');
+                _loadErrorEl.title = 'Klik untuk menutup';
+                _loadErrorEl.style.cssText = 'position:fixed; left:50%; bottom:24px; transform:translateX(-50%);' +
+                    ' z-index:99999; max-width:70vw; background:rgba(20,20,25,0.94); color:#fff;' +
+                    ' border:1px solid rgba(255,107,107,0.6); border-left:4px solid #ff6b6b; border-radius:8px;' +
+                    ' padding:12px 18px; font-family:sans-serif; font-size:14px; line-height:1.5;' +
+                    ' box-shadow:0 4px 18px rgba(0,0,0,0.4); cursor:pointer;';
+                _loadErrorEl.addEventListener('click', () => { _loadErrorEl.remove(); });
+                (document.body || document.documentElement).appendChild(_loadErrorEl);
+            }
+            _loadErrorEl.textContent = message;
+            clearTimeout(_loadErrorTimer);
+            // Alasannya bisa dua-tiga kalimat; durasi toast biasa terlalu pendek.
+            _loadErrorTimer = setTimeout(() => { if (_loadErrorEl) _loadErrorEl.remove(); }, 12000);
+        } catch (e) {
+            console.error('[VNHub API] Penolakan muat tidak dapat ditampilkan:', message);
+        }
+    });
+
     return {
         /**
          * Daftarkan callback yang dipanggil saat context hub sudah siap.
@@ -901,11 +936,12 @@ const VNHub = (() => {
          * berfungsi, bukan kosmetik.
          *
          * Field: bgm | voice | sfx (0..1), textSpeed (ms/karakter, makin kecil makin cepat),
-         * autoDelay (ms jeda auto-advance).
+         * autoDelay (ms jeda auto-advance), skipSeenOnly (skip berhenti di teks yang
+         * belum pernah dibaca).
          */
         settings: {
             _KEY: 'vn-player-volume-settings',
-            DEFAULTS: { bgm: 0.8, voice: 0.8, sfx: 0.8, textSpeed: 45, autoDelay: 2000 },
+            DEFAULTS: { bgm: 0.8, voice: 0.8, sfx: 0.8, textSpeed: 45, autoDelay: 2000, skipSeenOnly: false },
             _read: function () {
                 try { return Object.assign({}, this.DEFAULTS, JSON.parse(localStorage.getItem(this._KEY) || '{}')); }
                 catch (e) { return Object.assign({}, this.DEFAULTS); }
