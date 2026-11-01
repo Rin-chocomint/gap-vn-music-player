@@ -860,6 +860,12 @@
                         <span class="label-text">Tampilkan Overlay Log</span>
                         <input type="checkbox" id="toggle-log-overlay-checkbox" />
                     </div>
+
+                    <div class="option-row-checkbox"
+                        data-description="Menampilkan teks pemantau di pojok kiri atas layar: pemakaian CPU dan RAM tiap proses aplikasi, serta pekerjaan yang sedang berjalan seperti musik, video wallpaper, AudioContext, dan webview. Berlaku langsung tanpa menekan Apply dan hanya untuk sesi ini.">
+                        <span class="label-text">Tampilkan HUD Beban Kerja</span>
+                        <input type="checkbox" id="toggle-debug-hud-checkbox" />
+                    </div>
                 </div>
 
                 <div class="options-content-pane" id="update-options-pane">
@@ -1086,15 +1092,16 @@
     <!-- Renderer JS: urutan penting, state & utils harus lebih dulu -->
     <script src="./renderer/core/state.js"></script>
     <script src="./renderer/core/utils-ui.js"></script>
+    <script src="./renderer/screens/themes/theme-options.js"></script>
+    <script src="./renderer/screens/themes/theme-state.js"></script>
+    <script src="./renderer/screens/themes/theme-surface.js"></script>
     <script src="./renderer/settings/settings.js"></script>
     <script src="./renderer/editor/game-editor-store.js"></script>
     <script src="./renderer/editor/game-editor.js"></script>
     <script src="./renderer/settings/options-quit.js"></script>
     <script src="./renderer/settings/options-update.js"></script>
+    <script src="./renderer/components/debug-hud.js"></script>
     <script src="./renderer/musik/overlay-player.js"></script>
-    <script src="./renderer/screens/themes/theme-options.js"></script>
-    <script src="./renderer/screens/themes/theme-state.js"></script>
-    <script src="./renderer/screens/themes/theme-surface.js"></script>
     <script src="./renderer/musik/online-webview.js"></script>
     <script src="./renderer/musik/music-profiles.js"></script>
     <script src="./renderer/screens/title.js"></script>

@@ -665,6 +665,89 @@ ipcMain.on('open-main-devtools', () => {
     }
 });
 
+// =================== HUD Beban Kerja (debug) ================== //
+// Dipanggil HUD di jendela utama tiap detik, hanya selama HUD dinyalakan dari
+// Pengaturan > Debug. CPU dihitung dari selisih cumulativeCPUUsage per pid, sama
+// dengan harness pengukuran MPE-00: 100 berarti satu inti logis penuh.
+// percentCPUUsage sengaja tidak dipakai: nilainya "sejak panggilan getAppMetrics
+// terakhir di proses ini", jadi ikut kacau begitu ada pemanggil lain.
+const DEBUG_HUD_MAX_SAMPLE_GAP_MS = 5000;
+const debugHudCpuSamples = new Map();
+
+function describeWebContentsForHud(wc) {
+    let url = '';
+    try {
+        url = decodeURIComponent(wc.getURL());
+    } catch (e) {
+        return '';
+    }
+    if (/music\.youtube\.com/.test(url)) return 'YouTube Music';
+    if (/open\.spotify\.com/.test(url)) return 'Spotify';
+    if (/\/themes\/|gui-themes/.test(url)) return 'Tema GUI';
+    if (/\/index\.html(\?|#|$)/.test(url)) return 'Jendela utama';
+    // Webview yang belum diberi alamat sungguhan memuat halaman data: kosong,
+    // tapi tetap memegang satu proses renderer utuh.
+    if (/^(data|about):/.test(url)) return 'Halaman kosong';
+    const file = url.split(/[?#]/)[0].split('/').pop();
+    return file || url.slice(0, 40);
+}
+
+function collectDebugHudMetrics(now = Date.now()) {
+    const { webContents } = require('electron');
+    const labelsByPid = new Map();
+    const allContents = webContents.getAllWebContents();
+    for (const wc of allContents) {
+        if (wc.isDestroyed()) continue;
+        let pid;
+        try {
+            pid = wc.getOSProcessId();
+        } catch (e) {
+            continue;
+        }
+        const label = describeWebContentsForHud(wc);
+        if (!label) continue;
+        const labels = labelsByPid.get(pid) || [];
+        if (!labels.includes(label)) labels.push(label);
+        labelsByPid.set(pid, labels);
+    }
+
+    const alive = new Set();
+    const processes = app.getAppMetrics().map((p) => {
+        alive.add(p.pid);
+        const cumulative = p.cpu && typeof p.cpu.cumulativeCPUUsage === 'number' ? p.cpu.cumulativeCPUUsage : null;
+        const previous = debugHudCpuSamples.get(p.pid);
+        let cpu = null;
+        // Sampel yang terlalu tua (HUD sempat dimatikan) memberi rata-rata
+        // sepanjang jeda itu, bukan beban sekarang. Lebih jujur kosong dulu.
+        if (previous && cumulative !== null && now > previous.at && now - previous.at <= DEBUG_HUD_MAX_SAMPLE_GAP_MS) {
+            cpu = Math.max(0, ((cumulative - previous.cumulative) / ((now - previous.at) / 1000)) * 100);
+        }
+        if (cumulative !== null) debugHudCpuSamples.set(p.pid, { cumulative, at: now });
+        return {
+            pid: p.pid,
+            type: p.type,
+            name: p.name || p.serviceName || '',
+            label: (labelsByPid.get(p.pid) || []).join(' + '),
+            cpu,
+            workingSetKb: (p.memory && p.memory.workingSetSize) || 0,
+            privateKb: (p.memory && p.memory.privateBytes) || 0
+        };
+    });
+    for (const pid of debugHudCpuSamples.keys()) {
+        if (!alive.has(pid)) debugHudCpuSamples.delete(pid);
+    }
+
+    return {
+        logicalCores: require('os').cpus().length,
+        windows: BrowserWindow.getAllWindows().length,
+        webContents: allContents.length,
+        processes
+    };
+}
+
+ipcMain.handle('debug-hud:get-metrics', () => collectDebugHudMetrics());
+// =================== Akhir HUD Beban Kerja ================== //
+
 // Back-compat (buat dev aja ntar dihapus) : beberapa renderer lama masih pakai channel 'update-rpc'
 ipcMain.on('update-rpc', (event, data) => {
     updateRpcActivity(data);
@@ -685,6 +768,7 @@ const visualNovelsDirectory = path.join(__dirname, 'aset', 'game', 'visual_novel
 // Inisialisasi VN Engine modular (Rin.js)
 const vnEngine = require('./vn-engine');
 const updater = require('./vn-engine/updater');
+const guiThemeLoader = require('./gui-theme/theme-loader');
 const { normalizeScript, validateNovelMeta } = require('./vn-engine/schema-validator');
 // Init dilakukan setelah versionsManifest dimuat (baris bawah)
 // Lihat: vnEngine.initVNEngine() call di bawah
@@ -768,7 +852,6 @@ try {
 // Menghitung hash SHA-256 dari file
 function calculateFileHash(filePath) {
     try {
-const guiThemeLoader = require('./gui-theme/theme-loader');
         if (!fs.existsSync(filePath)) return null;
         const content = fs.readFileSync(filePath);
         return crypto.createHash('sha256').update(content).digest('hex');
@@ -1547,6 +1630,8 @@ function broadcastGlobalVolumeChange(volume) {
     BrowserWindow.getAllWindows().forEach(window => {
         window.webContents.send('global-volume-changed', volume);
     });
+    // Player VN terisolasi adalah view, bukan BrowserWindow.
+    vnEngine.notifyGlobalVolume(volume);
 }
 
 ipcMain.on('set-global-volume', (event, newVolume) => {
@@ -1631,8 +1716,6 @@ ipcMain.on('set-snow-feature-enabled', (event, enabled) => {
 
 // ======================================= Logika GIF Overlay =================================== //
 let gifOverlayWindows = new Map(); // Map<number, BrowserWindow> untuk ID unik
-    // Player VN terisolasi adalah view, bukan BrowserWindow.
-    vnEngine.notifyGlobalVolume(volume);
 let nextOverlayId = 1;
 const gifOverlayGeometry = new Map();
 
@@ -5132,6 +5215,11 @@ function getSubfolders(directory) {
 
 // === 2. Event on ready ===
 app.on('ready', () => {
+    // Pagar sesi tema dan handler IPC-nya harus berdiri sebelum jendela mana pun
+    // dibuat: permukaan tema memakai partition tersendiri, dan partition itu tidak
+    // boleh sempat hidup tanpa pagar jaringannya.
+    guiThemeLoader.install();
+
     // Load remembered settings snapshot (if it exists)
     loadUserSettingsFromDisk();
     try {
@@ -5215,11 +5303,6 @@ app.on('ready', () => {
                         // Ini memastikan switch di overlay selalu sinkron dengan status asli
                         overlayWindow.webContents.send('initial-settings-sync', {
                             snow: isSnowFeatureEnabled,
-    // Pagar sesi tema dan handler IPC-nya harus berdiri sebelum jendela mana pun
-    // dibuat: permukaan tema memakai partition tersendiri, dan partition itu tidak
-    // boleh sempat hidup tanpa pagar jaringannya.
-    guiThemeLoader.install();
-
                             miniPlayer: isMiniPlayerFeatureEnabled
                         });
                     }
@@ -6122,6 +6205,11 @@ function pasangPenjagaTutup(win, namaJendela) {
             detail: 'Kalau kamu keluar sekarang, perubahan itu hilang. Pilih Batal untuk kembali, lalu simpan lewat tombol Simpan di editor.'
         });
         if (pilihan === 0) {
+            // Keluar tanpa menyimpan juga membuang cadangan draft naskah dokumen yang
+            // terbuka di jendela ini. Harus di sini, bukan di unload renderer: navigasi
+            // sudah melepas konteks dokumennya di main sebelum unload menyala.
+            try { vnEngine.discardScriptDraftsFor(win.webContents); }
+            catch (e) { console.error('[Main] Gagal membuang draft naskah saat keluar:', e.message); }
             // preventDefault() di sini berarti "abaikan keberatan renderer",
             // yaitu LANJUTKAN penutupan — kebalikan dari arti biasanya.
             event.preventDefault();
@@ -6211,11 +6299,6 @@ function setupGameWindow(data) {
     let selectedWallpaper = data.selectedWallpaper || '';
     internetConnectionAllowed = false;
 
-            // Keluar tanpa menyimpan juga membuang cadangan draft naskah dokumen yang
-            // terbuka di jendela ini. Harus di sini, bukan di unload renderer: navigasi
-            // sudah melepas konteks dokumennya di main sebelum unload menyala.
-            try { vnEngine.discardScriptDraftsFor(win.webContents); }
-            catch (e) { console.error('[Main] Gagal membuang draft naskah saat keluar:', e.message); }
     if (typeof data === 'object' && data !== null) {
         skipScene = data.skipScene || false;
         selectedPlaylist = data.selectedPlaylist || '';

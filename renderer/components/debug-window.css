@@ -71,3 +71,25 @@
 
 /*------------------- end resize handle -------------------------*/
 /* =============================== End Window Debug ============================ */
+
+/*------------------- HUD beban kerja -------------------------*/
+/* Teks saja, tanpa kotak. Bayangan berlapis menjaga hijaunya tetap terbaca
+   di atas wallpaper terang maupun gelap, tema GUI, dan pemutar. Harus di atas
+   jendela log (9999999), dan pointer-events mati supaya tidak pernah
+   menghalangi klik apa pun di bawahnya. */
+#debug-hud {
+    position: fixed;
+    top: 8px;
+    left: 8px;
+    z-index: 2147483000;
+    pointer-events: none;
+    user-select: none;
+    white-space: pre;
+    text-align: left;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 12px;
+    line-height: 1.35;
+    color: #3dff6e;
+    text-shadow: 0 0 2px #000, 1px 1px 1px #000, -1px -1px 1px #000, 1px -1px 1px #000, -1px 1px 1px #000;
+}
+/*------------------- end HUD beban kerja -------------------------*/
