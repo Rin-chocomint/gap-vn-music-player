@@ -1,0 +1,28 @@
+[
+    { "type": "phase", "name": "Pembuka" },
+    { "type": "dialogue", "speaker": "Narator", "text": "Bab dimulai." },
+    { "type": "call", "target": "Blok Ulang" },
+    { "type": "dialogue", "speaker": "Rin", "text": "Kembali dari blok pertama." },
+    {
+        "type": "choice",
+        "speaker": "Narator",
+        "text": "Mau ke mana?",
+        "choices": [
+            { "text": "Ke taman", "target": "Taman" },
+            { "text": "Pulang", "target": "fase:Penutup", "condition": { "var": "lelah", "op": ">", "value": 0 } }
+        ]
+    },
+    { "type": "set_var", "name": "lelah", "op": "+=", "value": 1 },
+    { "type": "call", "target": "Blok Ulang" },
+    { "type": "dialogue", "speaker": "凛", "text": "こんにちは 🌸 baris dengan combining mark: é" },
+    { "type": "label", "name": "Blok Ulang" },
+    {
+        "type": "dialogue",
+        "speaker": "Narator",
+        "text": "Entri ini membawa field milik extension.",
+        "spriteSticky": true,
+        "muatanExtension": { "versi": 2, "data": [1, 2, 3] }
+    },
+    { "type": "return" },
+    { "type": "teleport_typo", "tujuan": "gerbang", "params": { "durasi": 400 } }
+]

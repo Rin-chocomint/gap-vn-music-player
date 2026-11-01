@@ -1,0 +1,145 @@
+[
+    {
+        "type": "phase",
+        "name": "Awal"
+    },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "[EN] MULAI"
+    },
+    {
+        "type": "jump",
+        "target": "Kota"
+    },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "[EN] SALAH-LINEAR-1"
+    },
+    {
+        "type": "label",
+        "name": "Kota"
+    },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "[EN] DI-KOTA"
+    },
+    {
+        "type": "choice",
+        "text": "[EN] Ke mana?",
+        "choices": [
+            {
+                "text": "[EN] Pasar",
+                "jump": "Kota.Pasar"
+            },
+            {
+                "text": "[EN] Los",
+                "jump": "Kota.Pasar.Los"
+            },
+            {
+                "text": "[EN] Kota lain",
+                "jump": "KotaBesar"
+            },
+            {
+                "text": "[EN] Penutup",
+                "jump": "fase:Penutup"
+            },
+            {
+                "text": "[EN] Penutup versi Inggris",
+                "jump": "phase:Penutup"
+            },
+            {
+                "text": "[EN] Kustom",
+                "jump": "##CUSTOM##"
+            },
+            {
+                "text": "[EN] Perintah",
+                "jump": "##EXIT_LABEL##"
+            },
+            {
+                "text": "[EN] Hilang",
+                "jump": "TidakAda"
+            },
+            {
+                "text": "[EN] Tanpa lompatan",
+                "target": "Kota"
+            }
+        ]
+    },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "[EN] SALAH-LINEAR-2"
+    },
+    {
+        "type": "label",
+        "name": "Kota.Pasar"
+    },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "[EN] DI-PASAR",
+        "muatanExtension": {
+            "versi": 2,
+            "data": [
+                1,
+                2,
+                3
+            ]
+        }
+    },
+    {
+        "type": "label",
+        "name": "Kota.Pasar.Los"
+    },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "[EN] DI-LOS"
+    },
+    {
+        "type": "jump",
+        "target": "fase:Penutup"
+    },
+    {
+        "type": "label",
+        "name": "KotaBesar"
+    },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "[EN] DI-KOTA-BESAR"
+    },
+    {
+        "type": "jump",
+        "targetVar": "tujuanDinamis",
+        "target": "Kota"
+    },
+    {
+        "type": "label",
+        "name": "##CUSTOM##"
+    },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "[EN] DI-KUSTOM"
+    },
+    {
+        "type": "jump",
+        "targetConcat": [
+            "Kota",
+            ".Pasar"
+        ]
+    },
+    {
+        "type": "phase",
+        "name": "Penutup"
+    },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "[EN] SELESAI"
+    }
+]

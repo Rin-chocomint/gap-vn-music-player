@@ -1,0 +1,40 @@
+[
+    { "type": "phase", "name": "Awal" },
+    { "type": "dialogue", "speaker": "Narator", "text": "Bab dimulai." },
+    { "type": "jump", "target": "Rumah" },
+
+    { "type": "label", "name": "Rumah" },
+    { "type": "dialogue", "speaker": "Rin", "text": "Sampai di rumah." },
+    { "type": "label", "name": "Rumah.Dapur" },
+    { "type": "dialogue", "speaker": "Rin", "text": "Bau masakan." },
+    { "type": "jump", "target": "##CONTINUE_PARENT##" },
+
+    { "type": "label", "name": "凛のへや" },
+    { "type": "dialogue", "speaker": "凛", "text": "へやにはいる。" },
+    { "type": "jump", "target": "fase:Penutup" },
+
+    {
+        "type": "choice",
+        "speaker": "Narator",
+        "text": "Mau ke mana?",
+        "choices": [
+            { "text": "Ke dapur", "jump": "Rumah.Dapur" },
+            { "text": "Ke kamar", "jump": "凛のへや" },
+            { "text": "Ke penutup lewat nama fase telanjang", "jump": "Penutup" },
+            { "text": "Diam saja", "jump": "" },
+            { "text": "Salah ketik", "jump": "Rumaah" },
+            { "text": "Field yang bukan kontrak", "target": "Rumah" }
+        ]
+    },
+
+    { "type": "call", "target": "Bantuan" },
+    { "type": "jump", "targetVar": "tujuanAkhir", "target": "Penutup" },
+    { "type": "jump", "targetConcat": ["fase:", { "var": "namaFase" }] },
+
+    { "type": "label", "name": "Bantuan" },
+    { "type": "dialogue", "speaker": "Narator", "text": "Blok yang dipanggil." },
+    { "type": "return" },
+
+    { "type": "phase", "name": "Penutup" },
+    { "type": "dialogue", "speaker": "Narator", "text": "Selesai." }
+]

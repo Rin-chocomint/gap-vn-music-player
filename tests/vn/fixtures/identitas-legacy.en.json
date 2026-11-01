@@ -1,0 +1,28 @@
+[
+    { "type": "phase", "name": "Pembuka" },
+    { "type": "dialogue", "speaker": "Narrator", "text": "The chapter begins." },
+    { "type": "call", "target": "Blok Ulang" },
+    { "type": "dialogue", "speaker": "Rin", "text": "Back from the first block." },
+    {
+        "type": "choice",
+        "speaker": "Narrator",
+        "text": "Where to?",
+        "choices": [
+            { "text": "To the park", "target": "Taman" },
+            { "text": "Go home", "target": "fase:Penutup", "condition": { "var": "lelah", "op": ">", "value": 0 } }
+        ]
+    },
+    { "type": "set_var", "name": "lelah", "op": "+=", "value": 1 },
+    { "type": "call", "target": "Blok Ulang" },
+    { "type": "dialogue", "speaker": "Rin", "text": "Hello 🌸 a line with a combining mark: é" },
+    { "type": "label", "name": "Blok Ulang" },
+    {
+        "type": "dialogue",
+        "speaker": "Narrator",
+        "text": "This entry carries extension-owned fields.",
+        "spriteSticky": true,
+        "muatanExtension": { "versi": 2, "data": [1, 2, 3] }
+    },
+    { "type": "return" },
+    { "type": "teleport_typo", "tujuan": "gerbang", "params": { "durasi": 400 } }
+]

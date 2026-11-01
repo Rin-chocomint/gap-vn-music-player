@@ -1,0 +1,22 @@
+[
+    { "type": "phase", "name": "pembuka", "background": "aula.png" },
+    { "type": "dialogue", "speaker": "Narator", "text": "Lampu aula menyala satu per satu." },
+    { "type": "set_var", "name": "kepercayaan", "op": "=", "value": 1 },
+    {
+        "type": "choice",
+        "text": "Menyapa duluan?",
+        "choices": [
+            { "text": "Sapa dia", "jump": "fase:akrab" },
+            { "text": "Diam saja", "jump": "fase:kaku" }
+        ]
+    },
+    { "type": "phase", "name": "akrab" },
+    { "type": "dialogue", "speaker": "Rin", "text": "Hai. Kupikir kamu tidak jadi datang." },
+    { "type": "set_var", "name": "kepercayaan", "op": "+=", "value": 1 },
+    { "type": "jump", "target": "fase:penutup" },
+    { "type": "phase", "name": "kaku" },
+    { "type": "dialogue", "speaker": "Rin", "text": "..." },
+    { "type": "jump", "target": "fase:penutup" },
+    { "type": "phase", "name": "penutup" },
+    { "type": "dialogue", "speaker": "Narator", "text": "Aula kembali sepi." }
+]

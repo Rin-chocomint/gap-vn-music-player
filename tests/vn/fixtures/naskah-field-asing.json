@@ -1,0 +1,12 @@
+[
+    { "type": "phase", "name": "uji" },
+    {
+        "type": "dialogue",
+        "speaker": "Rin",
+        "text": "Entri ini membawa field yang tidak dimodel UI editor.",
+        "spriteSticky": true,
+        "audioChannels": [{ "channel": "music2", "queue": ["satu.ogg", "dua.ogg"] }],
+        "bgmLoopStart": 12.5
+    },
+    { "type": "teleport_typo", "muatanExtension": { "versi": 2, "data": [1, 2, 3] } }
+]

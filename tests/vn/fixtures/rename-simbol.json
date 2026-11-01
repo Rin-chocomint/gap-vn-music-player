@@ -1,0 +1,33 @@
+[
+    { "type": "phase", "name": "Awal" },
+    { "type": "dialogue", "speaker": "Narator", "text": "MULAI" },
+    { "type": "jump", "target": "Kota" },
+    { "type": "dialogue", "speaker": "Narator", "text": "SALAH-LINEAR-1" },
+    { "type": "label", "name": "Kota" },
+    { "type": "dialogue", "speaker": "Narator", "text": "DI-KOTA" },
+    { "type": "choice", "text": "Ke mana?", "choices": [
+        { "text": "Pasar", "jump": "Kota.Pasar" },
+        { "text": "Los", "jump": "Kota.Pasar.Los" },
+        { "text": "Kota lain", "jump": "KotaBesar" },
+        { "text": "Penutup", "jump": "fase:Penutup" },
+        { "text": "Penutup versi Inggris", "jump": "phase:Penutup" },
+        { "text": "Kustom", "jump": "##CUSTOM##" },
+        { "text": "Perintah", "jump": "##EXIT_LABEL##" },
+        { "text": "Hilang", "jump": "TidakAda" },
+        { "text": "Tanpa lompatan", "target": "Kota" }
+    ] },
+    { "type": "dialogue", "speaker": "Narator", "text": "SALAH-LINEAR-2" },
+    { "type": "label", "name": "Kota.Pasar" },
+    { "type": "dialogue", "speaker": "Narator", "text": "DI-PASAR", "muatanExtension": { "versi": 2, "data": [1, 2, 3] } },
+    { "type": "label", "name": "Kota.Pasar.Los" },
+    { "type": "dialogue", "speaker": "Narator", "text": "DI-LOS" },
+    { "type": "jump", "target": "fase:Penutup" },
+    { "type": "label", "name": "KotaBesar" },
+    { "type": "dialogue", "speaker": "Narator", "text": "DI-KOTA-BESAR" },
+    { "type": "jump", "targetVar": "tujuanDinamis", "target": "Kota" },
+    { "type": "label", "name": "##CUSTOM##" },
+    { "type": "dialogue", "speaker": "Narator", "text": "DI-KUSTOM" },
+    { "type": "jump", "targetConcat": ["Kota", ".Pasar"] },
+    { "type": "phase", "name": "Penutup" },
+    { "type": "dialogue", "speaker": "Narator", "text": "SELESAI" }
+]

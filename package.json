@@ -4,9 +4,10 @@
   "main": "main.js",
   "scripts": {
     "start": "electron --unhandled-rejections=strict .",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "npm run test:vn",
+    "test:vn": "node --test \"tests/vn/**/*.test.js\"",
     "clean": "rimraf dist && rimraf %LocalAppData%\\Temp\\electron-packager",
-    "build": "electron-packager . Gap --platform=win32 --arch=x64 --out=dist --icon=aset/icon.ico --download.mirrorOptions.mirror=https://github.com/castlabs/electron-releases/releases/download/",
+    "build": "electron-packager . Gap --platform=win32 --arch=x64 --out=dist --icon=aset/icon.ico --ignore=\"^/tests($|/)\" --download.mirrorOptions.mirror=https://github.com/castlabs/electron-releases/releases/download/",
     "update-hashes": "node update-hashes.js"
   },
   "keywords": [],
@@ -21,6 +22,7 @@
     "@playwright/test": "^1.55.0",
     "electron": "https://github.com/castlabs/electron-releases#v44.5.1+wvcus",
     "electron-packager": "^17.1.2",
+    "jsdom": "^20.0.3",
     "rimraf": "^6.0.1"
   },
   "dependencies": {
