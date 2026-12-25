@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { JSDOM, VirtualConsole } = require('jsdom');
+const { createSpotifyAdMute } = require('../../renderer/musik/spotify-ad-mute');
 
 const root = path.join(__dirname, '../..');
 const online = fs.readFileSync(path.join(root, 'renderer/musik/online-webview.js'), 'utf8');
@@ -35,9 +36,15 @@ function fixture(t, initialService = 'ytmusic') {
         pause() { this.paused = true; calls.push('local:pause'); },
         play() { this.paused = false; calls.push('local:play'); }
     };
+    const adOption = { enabled: true };
+    const muteFails = { on: false };
     const spotifyWebview = {
         addEventListener(name, callback) { events[name] = callback; },
         send(channel, payload) { calls.push(`spotify:${payload.command}`); },
+        setAudioMuted(muted) {
+            if (muteFails.on) throw new Error('The WebView must be attached to the DOM');
+            calls.push(`spotify:muted:${muted}`);
+        },
         focus() {}, getAttribute(name) { return name === 'src' ? 'https://open.spotify.com/' : null; }
     };
     const webview = { executeJavaScript(command) { calls.push(`yt:${command}`); return Promise.resolve(); } };
@@ -53,6 +60,16 @@ function fixture(t, initialService = 'ytmusic') {
         webviewProgressPercent: 0, webviewCurrentTime: 0, webviewDuration: 0,
         webviewArtist: '', latestWebviewTitle: '', lastWebviewState: null, trackDuration: 0,
         spotifyShuffleBridge: { getState: () => ({ phase: 'stopped' }), receive() {}, trackChanged() {}, observeProgress() {} },
+        spotifyAnalyserSwitch: {
+            receiveStatus(status) { calls.push(`analyser-status:${status.state}`); },
+            receiveDiag() { calls.push('analyser-diag'); },
+            apply() {}
+        },
+        spotifyAdMute: createSpotifyAdMute({
+            setMuted: (muted) => spotifyWebview.setAudioMuted(muted),
+            isEnabled: () => adOption.enabled,
+            onMute: () => calls.push('ad-mute:toast')
+        }),
         playlistElement: element('playlist'),
         ipcRenderer: { send() {}, on(name, callback) { ipcEvents[name] = callback; }, invoke: async () => ({ ok: true }) },
         stopSpotifyShuffle() {}, updateShuffleIndicator() {}, updatePlaylistHighlight() {},
@@ -71,7 +88,7 @@ function fixture(t, initialService = 'ytmusic') {
     vm.runInContext(section(options, 'function renderPlaylist()', 'function renderOnlinePlaylist()'), ctx);
     vm.runInContext(section(options, "document.getElementById('play-pause').addEventListener", "document.getElementById('prev-music').addEventListener"), ctx);
     vm.runInContext(section(overlay, "ipcRenderer.on('forwarded-player-control-action'", '// ================================ ( End Overlay Musik Player )'), ctx);
-    return { ctx, calls, events, ipcEvents, timers, audioElement, element };
+    return { ctx, calls, events, ipcEvents, timers, audioElement, element, adOption, muteFails };
 }
 
 function playingUpdate(playing = true) {
@@ -230,4 +247,183 @@ test('reload selesai melepas guard source yang lama', t => {
     f.events['media-started-playing']();
     assert.equal(f.ctx.controlMode, 'webview');
     assert.equal(f.audioElement.paused, true);
+});
+
+// Umpan visualizer layanan online. `webviewAnalyserData` adalah `let` tingkat
+// atas, jadi tidak muncul sebagai properti ctx dan dibaca lewat vm.
+function analyserFrame(data) {
+    return { channel: 'analyser-data', args: [{ data, isPlaying: true }] };
+}
+
+function visualizerFeed(f) {
+    return Array.from(vm.runInContext('webviewAnalyserData', f.ctx));
+}
+
+test('frame analyser Spotify sampai ke visualizer saat Spotify memegang kontrol webview', async t => {
+    const f = fixture(t, 'spotify');
+    f.ctx.controlMode = 'webview';
+    await f.ctx.handleOnlineWebviewMessage(analyserFrame([9, 8, 7]), 'spotify');
+    assert.deepEqual(visualizerFeed(f), [9, 8, 7]);
+});
+
+test('frame analyser Spotify diabaikan saat musik lokal atau YouTube Music yang memegang kontrol', async t => {
+    const local = fixture(t, 'spotify');
+    await local.ctx.handleOnlineWebviewMessage(analyserFrame([9, 8, 7]), 'spotify');
+    assert.deepEqual(visualizerFeed(local), new Array(32).fill(0));
+
+    const yt = fixture(t, 'ytmusic');
+    yt.ctx.controlMode = 'webview';
+    await yt.ctx.handleOnlineWebviewMessage(analyserFrame([9, 8, 7]), 'spotify');
+    assert.deepEqual(visualizerFeed(yt), new Array(32).fill(0));
+});
+
+test('frame nol dari YouTube Music yang menganggur tidak menimpa frame Spotify', async t => {
+    const f = fixture(t, 'spotify');
+    f.ctx.controlMode = 'webview';
+    await f.ctx.handleOnlineWebviewMessage(analyserFrame([200, 180, 160]), 'spotify');
+    f.ctx.feedOnlineAnalyser('ytmusic', { data: [0, 0, 0] });
+    assert.deepEqual(visualizerFeed(f), [200, 180, 160]);
+});
+
+test('frame YouTube Music tetap diterima seperti sebelumnya selama Spotify tidak memegang kontrol', t => {
+    const f = fixture(t, 'ytmusic');
+    f.ctx.feedOnlineAnalyser('ytmusic', { data: [5, 6] });
+    assert.deepEqual(visualizerFeed(f), [5, 6]);
+});
+
+test('payload analyser yang kosong atau salah bentuk tidak mengubah umpan', t => {
+    const f = fixture(t, 'ytmusic');
+    f.ctx.feedOnlineAnalyser('ytmusic', { data: [5, 6] });
+    for (const bad of [undefined, null, {}, { data: [] }, { data: null }]) {
+        f.ctx.feedOnlineAnalyser('ytmusic', bad);
+    }
+    assert.deepEqual(visualizerFeed(f), [5, 6]);
+});
+
+test('layanan yang mengambil alih mengosongkan umpan visualizer layanan lama', async t => {
+    const f = fixture(t, 'ytmusic');
+    f.ctx.feedOnlineAnalyser('ytmusic', { data: [200, 180] });
+    await f.ctx.handleOnlineWebviewMessage(playingUpdate(), 'spotify');
+    assert.equal(f.ctx.controlledMusicService, 'spotify');
+    assert.deepEqual(visualizerFeed(f), [0, 0]);
+});
+
+test('status analyser Spotify diteruskan ke sakelar, status dari layanan lain diabaikan', async t => {
+    const f = fixture(t, 'spotify');
+    await f.ctx.handleOnlineWebviewMessage({ channel: 'analyser-status', args: [{ state: 'running', reason: '' }] }, 'spotify');
+    await f.ctx.handleOnlineWebviewMessage({ channel: 'analyser-status', args: [{ state: 'silent', reason: '' }] }, 'ytmusic');
+    assert.deepEqual(f.calls, ['analyser-status:running']);
+});
+
+test('webview Spotify yang selesai dimuat mengirim ulang keadaan sakelar analyser', t => {
+    const f = fixture(t);
+    let applied = 0;
+    f.ctx.spotifyAnalyserSwitch.apply = () => { applied++; };
+    f.events['dom-ready']();
+    assert.equal(applied, 1);
+});
+
+test('detak diagnosis analyser Spotify diteruskan ke sakelar, dari layanan lain diabaikan', async t => {
+    const f = fixture(t, 'spotify');
+    await f.ctx.handleOnlineWebviewMessage({ channel: 'analyser-diag', args: [{ info: { media: true } }] }, 'spotify');
+    await f.ctx.handleOnlineWebviewMessage({ channel: 'analyser-diag', args: [{ info: { media: false } }] }, 'ytmusic');
+    assert.deepEqual(f.calls, ['analyser-diag']);
+});
+
+// Mute iklan Spotify. Yang dibisukan adalah suara halaman Spotify, jadi dibaca dari
+// tiap pesan Spotify, termasuk yang ditahan gerbang acceptOnlineState.
+function adUpdate(isAd, playing = true) {
+    const message = playingUpdate(playing);
+    Object.assign(message.args[0], { isAd, adSignal: isAd ? 'explicit' : '' });
+    return message;
+}
+
+test('iklan Spotify membisukan webview-nya, dan lagu berikutnya mengembalikan suara', async t => {
+    const f = fixture(t, 'spotify');
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    assert.ok(f.calls.includes('spotify:muted:true'));
+    assert.equal(f.calls.filter(call => call === 'ad-mute:toast').length, 1);
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    assert.equal(f.calls.filter(call => call === 'spotify:muted:true').length, 1);
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(false), 'spotify');
+    assert.ok(f.calls.includes('spotify:muted:false'));
+    assert.equal(f.ctx.spotifyAdMute.isMuted(), false);
+});
+
+test('opsi Auto Mute Ads mati: iklan tidak dibisukan; dimatikan di tengah iklan mengembalikan suara', async t => {
+    const f = fixture(t, 'spotify');
+    f.adOption.enabled = false;
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    assert.equal(f.calls.some(call => call.startsWith('spotify:muted')), false);
+    f.adOption.enabled = true;
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    assert.ok(f.calls.includes('spotify:muted:true'));
+    f.adOption.enabled = false;
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    assert.equal(f.calls.at(-1), 'spotify:muted:false');
+});
+
+test('pesan iklan Spotify yang ditahan gerbang (layanan lain memegang kontrol) tetap membisukan webview Spotify', async t => {
+    const f = fixture(t, 'ytmusic');
+    f.ctx.controlMode = 'webview';
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true, false), 'spotify');
+    assert.deepEqual(f.calls.filter(call => call.startsWith('spotify:')), ['spotify:muted:true']);
+    assert.equal(f.ctx.controlledMusicService, 'ytmusic');
+});
+
+test('layanan lain yang mengambil alih melepas pembisuan iklan', async t => {
+    const f = fixture(t, 'spotify');
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    await f.ctx.handleOnlineWebviewMessage(playingUpdate(), 'ytmusic');
+    assert.equal(f.ctx.controlledMusicService, 'ytmusic');
+    assert.equal(f.ctx.spotifyAdMute.isMuted(), false);
+    assert.ok(f.calls.includes('spotify:muted:false'));
+});
+
+test('pembisuan iklan dilepas saat halaman utama Spotify berganti, bukan saat navigasi di tempat', async t => {
+    const f = fixture(t, 'spotify');
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    f.events['did-start-navigation']({ isMainFrame: true, isInPlace: true });
+    f.events['did-start-navigation']({ isMainFrame: false, isInPlace: false });
+    assert.equal(f.ctx.spotifyAdMute.isMuted(), true);
+    f.events['did-start-navigation']({ isMainFrame: true, isInPlace: false });
+    assert.equal(f.ctx.spotifyAdMute.isMuted(), false);
+});
+
+test('webview Spotify yang dihancurkan atau proses renderernya mati melepas pembisuan iklan', async t => {
+    for (const eventName of ['destroyed', 'render-process-gone']) {
+        const f = fixture(t, 'spotify');
+        await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+        assert.equal(f.ctx.spotifyAdMute.isMuted(), true);
+        f.events[eventName]();
+        assert.equal(f.ctx.spotifyAdMute.isMuted(), false);
+    }
+});
+
+test('webview yang belum siap menolak setAudioMuted: tidak ditandai bisu, dicoba lagi di pesan berikutnya', async t => {
+    const f = fixture(t, 'spotify');
+    f.muteFails.on = true;
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    assert.equal(f.ctx.spotifyAdMute.isMuted(), false);
+    f.muteFails.on = false;
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    assert.equal(f.ctx.spotifyAdMute.isMuted(), true);
+});
+
+test('iklan yang dibisukan tidak menggerakkan visualizer', async t => {
+    const f = fixture(t, 'spotify');
+    f.ctx.controlMode = 'webview';
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(true), 'spotify');
+    await f.ctx.handleOnlineWebviewMessage(analyserFrame([200, 180, 160]), 'spotify');
+    assert.deepEqual(visualizerFeed(f), [0, 0, 0]);
+    await f.ctx.handleOnlineWebviewMessage(adUpdate(false), 'spotify');
+    await f.ctx.handleOnlineWebviewMessage(analyserFrame([200, 180, 160]), 'spotify');
+    assert.deepEqual(visualizerFeed(f), [200, 180, 160]);
+});
+
+test('visualizer membaca umpan bersama, bukan variabel lokal yang menyaingi online-webview.js', () => {
+    // Deklarasi lokal di options-quit.js memutus umpan Spotify tanpa error apa pun.
+    assert.deepEqual(options.match(/\b(?:let|const|var)\s+webviewAnalyserData\b/g) || [], []);
+    assert.equal((online.match(/\blet\s+webviewAnalyserData\b/g) || []).length, 1);
+    assert.match(options, /feedOnlineAnalyser\('ytmusic', e\.args\[0\]\)/);
 });
