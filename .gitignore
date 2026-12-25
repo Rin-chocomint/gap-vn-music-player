@@ -29,6 +29,13 @@ aset/konten/about-chocomint.html
 # terlempar keluar repo.
 aset/game/visual_novels/*
 !aset/game/visual_novels/Demo*/
+# Demo Legacy tinggal bahan uji lokal untuk hub lama, tidak ikut repo.
+aset/game/visual_novels/Demo*Legacy*/
+# Progres main ditulis aplikasi ke dalam folder novel, termasuk novel demo.
+aset/game/visual_novels/*/saves/
+aset/game/visual_novels/*/story-vars.json
+aset/game/visual_novels/*/hub-flags.json
+aset/game/visual_novels/*/achievements-state.json
 !aset/game/visual_novels/taruh folder berisi code novel ke sini.txt
 
 # Artefak pengembangan.
