@@ -5243,7 +5243,7 @@ app.on('ready', () => {
             if (mode === 'native') {
                 setupNativeYTMusicWindow(settings);
             } else if (mode === 'native-spotify') {
-                setupNativeSpotifyWindow();
+                setupNativeSpotifyWindow(settings);
             } else {
                 setupGameWindow(settings);
             }
@@ -5471,7 +5471,7 @@ ipcMain.on('open-main-window', (event, data) => {
     if (mode === 'native') {
         setupNativeYTMusicWindow(data);
     } else if (mode === 'native-spotify') {
-        setupNativeSpotifyWindow();
+        setupNativeSpotifyWindow(data);
     } else if (mode === 'gif-overlay') {
         setupGifOverlayStandaloneWindow(data);
     } else {
@@ -5480,47 +5480,12 @@ ipcMain.on('open-main-window', (event, data) => {
 });
 
 // === Setup Native Spotify Window ===
-// Satu jendela berisi webview Spotify, tanpa scraper, ad skipper, atau overlay
-// milik mode native YT Music. Partition, UA, dan Widevine diurus
-// spotify-session.js; internetnya selalu terbuka karena penyaring mode game
-// cuma berlaku saat currentAppMode === 'game'.
-function setupNativeSpotifyWindow() {
-    console.log('[Main] Memulai mode Native Spotify');
-    currentAppMode = 'native-spotify';
-
-    mainWindow = new BrowserWindow({
-        width: 1280,
-        height: 800,
-        minWidth: 800,
-        minHeight: 600,
-        icon: path.join(__dirname, 'aset', 'ikon.jpg'),
-        autoHideMenuBar: true,
-        webPreferences: {
-            nodeIntegration: true,
-            contextIsolation: false,
-            webviewTag: true,
-        },
-    });
-    mainWindow.setMenu(null);
-    mainWindow.loadFile('native-spotify.html');
-
-    // Tanpa ini, menutup jendela Spotify tidak mengakhiri aplikasi selama jendela
-    // pembaruan dari cek otomatis di bawah masih terbuka.
-    pasangPenjagaTutup(mainWindow, 'jendela Spotify');
-
-    mainWindow.webContents.once('did-finish-load', () => {
-        setTimeout(() => updater.autoCheckAndPrompt('native-spotify'), 1200);
-    });
-
-    mainWindow.on('closed', () => {
-        mainWindow = null;
-        flushUserSettingsToDisk();
-    });
-
-    if (userSettings.rpcEnabled === true) {
-        isRpcEnabled = true;
-        initRPC();
-    }
+// Cangkang yang sama dengan mode native YT Music (setupNativeMusicWindow):
+// native-player.html dalam varian Spotify, jadi pengaturan, overlay, dan IPC-nya
+// bersama. Partition, UA, dan Widevine tetap diurus spotify-session.js; internetnya
+// selalu terbuka karena penyaring mode game cuma berlaku saat currentAppMode === 'game'.
+function setupNativeSpotifyWindow(data) {
+    setupNativeMusicWindow(data, NATIVE_MUSIC_SERVICES.spotify);
 }
 
 // === Setup GIF Overlay Standalone Window ===
@@ -5602,8 +5567,33 @@ function setupGifOverlayStandaloneWindow(data) {
     }
 }
 
+// Layanan yang berbagi cangkang jendela native (native-player.html). Yang berbeda
+// hanya isi tabel ini; IPC, overlay mode, mini player, dan rhythm overlay bersama.
+// adSkipperWindow: jendela auto-klik tombol skip hanya berguna untuk YT Music.
+// Spotify tidak punya tombol skip, jadi mute iklannya diurus halamannya sendiri.
+const NATIVE_MUSIC_SERVICES = {
+    ytmusic: {
+        appMode: 'native',
+        pageQuery: null,
+        updaterMode: 'native',
+        closeGuardName: 'jendela YT Music',
+        adSkipperWindow: true
+    },
+    spotify: {
+        appMode: 'native-spotify',
+        pageQuery: { service: 'spotify' },
+        updaterMode: 'native-spotify',
+        closeGuardName: 'jendela Spotify',
+        adSkipperWindow: false
+    }
+};
+
 function setupNativeYTMusicWindow(data) {
-    currentAppMode = 'native';
+    setupNativeMusicWindow(data, NATIVE_MUSIC_SERVICES.ytmusic);
+}
+
+function setupNativeMusicWindow(data, service) {
+    currentAppMode = service.appMode;
     const nativeAdSkipper = (data && typeof data.nativeAdSkipper === 'boolean')
         ? data.nativeAdSkipper
         : (userSettings && userSettings.adSkipperEnabled === true);
@@ -5641,15 +5631,15 @@ function setupNativeYTMusicWindow(data) {
         fullscreen: nativeStartFullscreen,
     });
 
-    mainWindow.loadFile('native-player.html');
+    mainWindow.loadFile('native-player.html', service.pageQuery ? { query: service.pageQuery } : {});
 
     // Pengecekan update otomatis segera setelah native player terbuka.
     // Diberi jeda singkat agar tidak bersaing dengan proses load webview/login.
     mainWindow.webContents.once('did-finish-load', () => {
-        setTimeout(() => updater.autoCheckAndPrompt('native'), 1200);
+        setTimeout(() => updater.autoCheckAndPrompt(service.updaterMode), 1200);
     });
 
-    if (userSettings.adSkipperEnabled === true) {
+    if (service.adSkipperWindow && userSettings.adSkipperEnabled === true) {
         createAdSkipperWindow();
     }
 
@@ -5961,7 +5951,7 @@ function setupNativeYTMusicWindow(data) {
         }
     });
 
-    pasangPenjagaTutup(mainWindow, 'jendela YT Music');
+    pasangPenjagaTutup(mainWindow, service.closeGuardName);
 
     mainWindow.webContents.on('did-finish-load', () => {
         // Kita tidak perlu insertCSS drag region lagi karena sudah ada di Title Bar custom
@@ -6080,6 +6070,20 @@ function setupNativeYTMusicWindow(data) {
                 data: analyserData.rawData || analyserData.data
             });
         }
+    });
+
+    // Status iklan dari halaman Spotify. Jalur terpisah dari ad-status-update milik
+    // YT Music karena handler itu ikut memunculkan jendela Ad Skipper (auto-klik skip)
+    // yang tidak berarti untuk Spotify. Yang dibagi hanya akibatnya: kondisi GIF
+    // "saat iklan" dan status iklan di rhythm overlay.
+    ipcMain.on('native-ad-state', (event, active) => {
+        const state = active === true ? 'waiting' : 'none';
+        const previousAdState = lastAdState;
+        lastAdState = state;
+        if (isRhythmOverlayEnabled && rhythmOverlayWindow && !rhythmOverlayWindow.isDestroyed()) {
+            rhythmOverlayWindow.webContents.send('rhythm-ad-state', { active: state === 'waiting' });
+        }
+        if (previousAdState !== state) evaluateGifOverlayVisibility();
     });
 
     // --- Native Mode: Ad Skipper & Mini Player  ---

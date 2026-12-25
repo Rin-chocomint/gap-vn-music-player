@@ -955,13 +955,57 @@
                 transform: rotate(360deg);
             }
         }
+
+        /* Varian Spotify (?service=spotify): bagian khusus YT Music disembunyikan dan
+           aksen loading mengikuti warna Spotify. */
+        body[data-service="spotify"] [data-service-only="ytmusic"] {
+            display: none;
+        }
+
+        body[data-service="spotify"] .progress-bar {
+            background-color: #1ed760;
+            box-shadow: 0 0 10px rgba(30, 215, 96, 0.5);
+        }
+
+        /* Kolom profil lagu untuk tema dan kecepatan belum berlaku di Spotify. */
+        body[data-service="spotify"] .gap-music-profile label:has([data-field="dynamicThemeEnabled"]),
+        body[data-service="spotify"] .gap-music-profile label:has([data-field="dynamicThemeMode"]),
+        body[data-service="spotify"] .gap-music-profile label:has([data-field="playbackSpeed"]) {
+            display: none;
+        }
+
+        #service-status-actions {
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+            margin-top: 24px;
+        }
+
+        #service-status-actions[hidden] {
+            display: none;
+        }
+
+        #service-status-actions button {
+            padding: 8px 18px;
+            border: none;
+            border-radius: 20px;
+            background: #1ed760;
+            color: #000;
+            font: inherit;
+            cursor: pointer;
+        }
+
+        #service-status-actions button.secondary {
+            background: #333;
+            color: #ddd;
+        }
     </style>
 </head>
 
 <body>
     <div id="title-bar">
         <div class="title"><img id="site-favicon" alt="ytmusic"
-                style="height: 20px; margin-right: 8px; vertical-align: middle;"> GAP YTMusic Enhanced Plus >///</div>
+                style="height: 20px; margin-right: 8px; vertical-align: middle;"> <span id="app-title-text">GAP YTMusic Enhanced Plus >///</span></div>
         <div class="controls">
             <button class="control-btn" id="btn-settings" title="Settings">⚙️</button>
             <button class="control-btn" id="btn-min" title="Minimize">─</button>
@@ -980,11 +1024,11 @@
         <section id="native-global-settings-panel" class="music-settings-tab-panel" role="tabpanel"
             data-music-settings-panel="global">
         <div class="setting-item">
-            <label><input type="checkbox" id="opt-adskipper"> Enable Ad Skipper</label>
+            <label><input type="checkbox" id="opt-adskipper"> <span id="opt-adskipper-text">Enable Ad Skipper</span></label>
             <div class="sub-setting">
                 <label><input type="checkbox" id="opt-automute"> Auto Mute Ads</label>
             </div>
-            <div class="sub-setting">
+            <div class="sub-setting" data-service-only="ytmusic">
                 <label><input type="checkbox" id="opt-autoskip"> Auto Click Skip</label>
             </div>
         </div>
@@ -1006,7 +1050,7 @@
         <div class="setting-item">
             <label><input type="checkbox" id="opt-rpc"> Enable Discord RPC</label>
         </div>
-        <div class="setting-item">
+        <div class="setting-item" data-service-only="ytmusic">
             <label><input type="checkbox" id="opt-dynamic-theme"> Enable Dynamic ytMusic Styling</label>
             <div class="sub-setting" id="opt-dynamic-theme-sub" style="display:none;">
                 <label style="margin-bottom: 4px;">Mode</label>
@@ -1020,7 +1064,7 @@
                 </select>
             </div>
         </div>
-        <div class="setting-item">
+        <div class="setting-item" data-service-only="ytmusic">
             <label><input type="checkbox" id="opt-process-hints"> Show process indicator hints</label>
         </div>
         <div class="setting-item">
@@ -1084,7 +1128,7 @@
             </div>
         </div>
 
-        <div class="setting-item">
+        <div class="setting-item" data-service-only="ytmusic">
             <label style="display:flex; align-items:center; gap: 8px; color: #fff;">
                 Playback Speed (Mod)
             </label>
@@ -1111,7 +1155,9 @@
     </div>
 
     <div id="webview-container">
-        <webview id="music-view" src="https://music.youtube.com" preload="./webview-preload.js"></webview>
+        <!-- Webview dibuat oleh skrip sesuai layanan (YT Music atau Spotify): partition,
+             preload, dan alamat awalnya berbeda, dan atributnya harus ada sebelum
+             halaman pertama dimuat. -->
 
         <!-- Side Loading UI -->
         <div id="side-loading-ui">
@@ -1120,6 +1166,10 @@
                 <div id="loading-subtext" class="loading-subtext"></div>
                 <div class="progress-container">
                     <div id="loading-progress-bar" class="progress-bar"></div>
+                </div>
+                <div id="service-status-actions" hidden>
+                    <button type="button" id="service-retry-button">Coba lagi</button>
+                    <button type="button" id="service-skip-button" class="secondary">Buka tanpa pemutaran</button>
                 </div>
             </div>
         </div>
@@ -1279,7 +1329,32 @@
         const { ipcRenderer } = require('electron');
         const fs = require('fs');
         const path = require('path');
-        const webview = document.getElementById('music-view');
+        // --- Layanan (YT Music atau Spotify) ---
+        // Halaman yang sama melayani dua mode boot; main.js memilihnya lewat ?service=.
+        const SERVICE = new URLSearchParams(location.search).get('service') === 'spotify' ? 'spotify' : 'ytmusic';
+        const IS_SPOTIFY = SERVICE === 'spotify';
+        const SERVICE_LABEL = IS_SPOTIFY ? 'Spotify' : 'ytMusic';
+        document.body.dataset.service = SERVICE;
+
+        // Partition dan preload harus sudah ada sebelum halaman pertama dimuat, dan
+        // keduanya berbeda per layanan, jadi webview dibuat di sini, bukan di markup.
+        function createServiceWebview() {
+            const view = document.createElement('webview');
+            view.id = 'music-view';
+            if (IS_SPOTIFY) {
+                // Alamat awalnya diisi jembatan Spotify sesudah modul DRM siap.
+                view.setAttribute('partition', 'persist:spotify');
+                view.setAttribute('preload', './spotify-preload.js');
+                view.setAttribute('allowpopups', '');
+            } else {
+                view.setAttribute('preload', './webview-preload.js');
+                view.setAttribute('src', 'https://music.youtube.com');
+            }
+            document.getElementById('webview-container').insertBefore(view, document.getElementById('side-loading-ui'));
+            return view;
+        }
+
+        const webview = createServiceWebview();
 
         // Visualizer State
         let previousVisualizerValues = [];
@@ -1371,6 +1446,9 @@
         // Setup Speed Mod Logic di Native Host
         const optPlaybackSpeed = document.getElementById('opt-playback-speed');
         function applyNativePlaybackSpeed(value) {
+            // Elemen media Spotify tidak terjangkau querySelector (lepas dari DOM);
+            // perintahnya harus lewat preload dan belum dikerjakan.
+            if (IS_SPOTIFY) return;
             const selectedValue = ['0.75', '1.0', '1.25', '1.5', 'nightcore'].includes(String(value))
                 ? String(value)
                 : '1.0';
@@ -1543,6 +1621,73 @@
             }, 500);
         }
 
+        // --- Varian Spotify ---
+        // Yang khusus Spotify ada di renderer/musik/native-spotify-bridge.js; di sini
+        // hanya pemasangannya ke elemen halaman.
+        let spotifyBridge = null;
+
+        function syncSpotifyAnalyser() {
+            // Analyser mengalihkan suara pemutar lewat Web Audio, jadi hanya menyala
+            // selama ada fitur yang memakai datanya.
+            if (spotifyBridge) spotifyBridge.setAnalyserWanted(miniPlayerEnabled || rhythmOverlayEnabled);
+        }
+
+        if (IS_SPOTIFY) {
+            document.title = 'GAP Spotify';
+            document.getElementById('app-title-text').textContent = 'GAP Spotify Enhanced Plus >///';
+            document.getElementById('site-favicon').alt = 'spotify';
+            const adLabel = document.getElementById('opt-adskipper-text');
+            if (adLabel) adLabel.textContent = 'Enable Ad Helper (mute only)';
+
+            const statusActions = document.getElementById('service-status-actions');
+            const retryButton = document.getElementById('service-retry-button');
+            const skipButton = document.getElementById('service-skip-button');
+            let retryAction = null;
+            let skipAction = null;
+            retryButton.addEventListener('click', () => { if (retryAction) retryAction(); });
+            skipButton.addEventListener('click', () => { if (skipAction) skipAction(); });
+
+            spotifyBridge = require('./renderer/musik/native-spotify-bridge.js').createNativeSpotifyBridge({
+                webview,
+                invoke: (channel) => ipcRenderer.invoke(channel),
+                send: (channel, payload) => ipcRenderer.send(channel, payload),
+                ui: {
+                    // Memakai lapisan loading yang sama dengan YT Music supaya pesan
+                    // persiapan DRM dan galat muat tampil di tempat yang sama.
+                    showStatus(text, { retry = null, skip = null } = {}) {
+                        retryAction = retry;
+                        skipAction = skip;
+                        retryButton.hidden = !retry;
+                        skipButton.hidden = !skip;
+                        statusActions.hidden = !retry && !skip;
+                        if (sideLoadingUi) {
+                            sideLoadingUi.style.transition = 'none';
+                            sideLoadingUi.style.display = 'flex';
+                            sideLoadingUi.style.opacity = '1';
+                        }
+                        updateLoadingProgress(text, '', 0);
+                    },
+                    hideStatus() {
+                        statusActions.hidden = true;
+                        // Muat ulang sesudah galat harus memulai pelacakan loading dari awal;
+                        // did-start-loading mengabaikannya selama loadingComplete masih true.
+                        loadingComplete = false;
+                        loadingPhase = 0;
+                    }
+                },
+                notify: (message, type) => ipcRenderer.send('request-global-notification', { title: 'GAP Spotify', message, type }),
+                adOptions: () => ({ master: optAdSkipper.checked, mute: optAutoMute.checked }),
+                log: (...args) => console.log('[Native Host]', ...args)
+            });
+
+            webview.addEventListener('page-favicon-updated', (e) => {
+                const icon = document.getElementById('site-favicon');
+                if (icon && e.favicons && e.favicons[0]) icon.src = e.favicons[0];
+            });
+
+            spotifyBridge.start();
+        }
+
         // === HYBRID LOADING PROGRESS SYSTEM ===
         // Sistem progress loading berbasis milestone dengan 2 fase terpisah:
         // Fase A (Connection): Progress 0% -> 100%
@@ -1558,8 +1703,8 @@
         // Fase 2-3 = "Loading" cycle (reset ke 0%, lalu 0% -> 100%)
         const phaseProgress = {
             // === FASE A: CONNECTION ===
-            0: { title: 'Connecting ytMusic', percent: 0, text: 'Waiting for connection...', cycle: 'connection' },
-            1: { title: 'Connecting ytMusic', percent: 100, text: 'Connection established!', cycle: 'connection' },
+            0: { title: 'Connecting ' + SERVICE_LABEL, percent: 0, text: 'Waiting for connection...', cycle: 'connection' },
+            1: { title: 'Connecting ' + SERVICE_LABEL, percent: 100, text: 'Connection established!', cycle: 'connection' },
             // === FASE B: LOADING (progress bar reset) ===
             2: { title: 'Loading website', percent: 50, text: 'Initializing player...', cycle: 'loading' },
             3: { title: 'Loading website', percent: 100, text: 'Player ready!', cycle: 'loading' }
@@ -1939,6 +2084,8 @@
         }
 
         function applyDynamicThemeState(runtimeSettings = null) {
+            // Styling dinamis hanya ada untuk YT Music.
+            if (IS_SPOTIFY) return;
             const isProfileOverride = runtimeSettings && typeof runtimeSettings === 'object';
             if (!isProfileOverride) toggleDynamicThemeSubOptions();
 
@@ -2022,6 +2169,11 @@
         window.applyMusicProfilePlaybackSpeed = (effective) => applyNativePlaybackSpeed(effective?.playbackSpeed);
         window.addEventListener('gap-music-profile-effective-settings', (event) => {
             const effective = event.detail || {};
+            if (IS_SPOTIFY) {
+                // Profil lagu bisa menyalakan rhythm overlay hanya untuk lagu ini.
+                rhythmOverlayEnabled = effective.rhythmOverlayEnabled === true;
+                syncSpotifyAnalyser();
+            }
             window.applyMusicProfileDynamicTheme(effective);
             window.applyMusicProfilePlaybackSpeed(effective);
         });
@@ -2036,15 +2188,21 @@
             optAutoMute.disabled = !adSkipperEnabled;
             optAutoSkip.disabled = !adSkipperEnabled;
 
-            // Kirim ke Webview
-            if (webview.isLoading()) {
-                webview.addEventListener('did-finish-load', sendSettingsToWebview, { once: true });
+            if (IS_SPOTIFY) {
+                // Spotify tanpa tombol skip: tidak ada preload yang diberi setelan dan tidak
+                // ada jendela Ad Skipper. Yang berlaku hanya mute iklan, seketika.
+                spotifyBridge.reevaluateAdMute();
             } else {
-                sendSettingsToWebview();
-            }
+                // Kirim ke Webview
+                if (webview.isLoading()) {
+                    webview.addEventListener('did-finish-load', sendSettingsToWebview, { once: true });
+                } else {
+                    sendSettingsToWebview();
+                }
 
-            // Toggle Jendela Ad Skipper (Popup)
-            ipcRenderer.send('toggle-ad-skipper-window', adSkipperEnabled);
+                // Toggle Jendela Ad Skipper (Popup)
+                ipcRenderer.send('toggle-ad-skipper-window', adSkipperEnabled);
+            }
 
             // Sinkronisasi Pengaturan dengan Proses Utama (Krusial untuk UI Ad Skipper)
             ipcRenderer.send('save-settings', {
@@ -2125,6 +2283,7 @@
                 optMiniPlayerSub.style.display = miniPlayerEnabled ? 'block' : 'none';
             }
             ipcRenderer.send('toggle-mini-player', miniPlayerEnabled);
+            syncSpotifyAnalyser();
         };
 
         if (optMiniPlayerHideOnCursor) {
@@ -2141,6 +2300,7 @@
                 rhythmOverlayEnabled = optRhythmOverlay.checked;
                 ipcRenderer.send('toggle-rhythm-overlay', rhythmOverlayEnabled);
                 ipcRenderer.send('save-settings', { rhythmOverlayEnabled: rhythmOverlayEnabled });
+                syncSpotifyAnalyser();
                 // Sub-setting hanya relevan saat overlay aktif
                 if (optRhythmOverlaySub) {
                     optRhythmOverlaySub.style.display = optRhythmOverlay.checked ? 'block' : 'none';
@@ -2264,11 +2424,13 @@
         webview.addEventListener('dom-ready', () => {
             // Suntikkan CSS untuk menyembunyikan scrollbar di dalam webview jika diperlukan
             // webview.insertCSS('::-webkit-scrollbar { display: none; }');
-            webview.send('set-native-mode', true); // Aktifkan mode native di preload
-            sendSettingsToWebview();
+            if (!IS_SPOTIFY) {
+                webview.send('set-native-mode', true); // Aktifkan mode native di preload
+                sendSettingsToWebview();
 
-            // Terapkan status tema dinamis setelah webview siap
-            applyDynamicThemeState();
+                // Terapkan status tema dinamis setelah webview siap
+                applyDynamicThemeState();
+            }
 
             // === Milestone 2: DOM Ready ===
             advanceLoadingPhase(2);
@@ -2295,6 +2457,7 @@
             // Teruskan pesan spesifik ke Proses Utama
             if (channel === 'playback-update') {
                 ipcRenderer.send('playback-update', data);
+                if (IS_SPOTIFY) spotifyBridge.onPlaybackUpdate(data);
 
                 // Update currentMusicInfo untuk modal per-GIF settings
                 if (data) {
@@ -2320,7 +2483,7 @@
                 }
             } else if (channel === 'analyser-data') {
                 // --- Pemrosesan Visualizer (Diporting dari Mode Game) ---
-                const rawData = data.data || [];
+                const rawData = IS_SPOTIFY ? spotifyBridge.frameForVisualizer(data.data || []) : (data.data || []);
                 const isPlaying = data.isPlaying;
 
                 // 1. Potong menjadi 32 bin (cocok dengan Mode Game)
@@ -2357,6 +2520,9 @@
                     isPlaying: isPlaying 
                 });
 
+            } else if (channel === 'analyser-status' || channel === 'analyser-diag') {
+                // Hanya dikirim preload Spotify.
+                if (IS_SPOTIFY) spotifyBridge.onAnalyserMessage(channel, data);
             } else if (channel === 'ad-status-update') {
                 // Buat data untuk main.js guna menangani koordinat klik
                 const payload = {
