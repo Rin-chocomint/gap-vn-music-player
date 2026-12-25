@@ -7,7 +7,7 @@
     "type": "dialogue",
     "speaker": "Narator",
     "background": "../scene_bg_1788521435125.jpeg",
-    "text": "Chapter tiga menguji efek dan pergantian layar."
+    "text": "Bab ini memperlihatkan efek layar dan pergantian adegan."
   },
   {
     "type": "dialogue",
@@ -21,7 +21,7 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Efek yang MEMBLOKIR: cerita tidak boleh maju sampai efeknya usai.",
+    "text": "Efek juga bisa menahan cerita. Baris berikutnya baru muncul setelah efek ini selesai.",
     "specialEvent": {
       "type": "glitch_screen",
       "duration": 1200,
@@ -48,7 +48,7 @@
     "type": "dialogue",
     "speaker": "Narator",
     "background": "../scene_bg_1788521435125.jpeg",
-    "text": "Kembali ke panggung. Latar dipasang ulang di sini.",
+    "text": "Sekarang kita kembali ke cerita dengan latar semula.",
     "transition": "fade_white"
   },
   {
@@ -58,7 +58,7 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Galeri sudah ditutup, cerita lanjut."
+    "text": "Galeri ditutup, dan cerita berlanjut dari sini."
   },
   {
     "type": "phase",
@@ -68,6 +68,6 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Chapter tiga selesai."
+    "text": "Bab tiga selesai. Terima kasih sudah mencoba demo ini."
   }
 ]

@@ -7,7 +7,7 @@
     "type": "dialogue",
     "speaker": "Narator",
     "background": "../scene_bg_1788521435125.jpeg",
-    "text": "Chapter dua menguji percabangan. Tiap pilihan yang dijawab menulis Auto Save."
+    "text": "Bab ini memperlihatkan percabangan cerita. Setiap pilihan yang kamu jawab tersimpan otomatis."
   },
   {
     "type": "set_var",
@@ -18,7 +18,7 @@
   {
     "type": "choice",
     "speaker": "Narator",
-    "text": "Ambil satu. Nilainya ditambahkan ke variabel poin.",
+    "text": "Pilih salah satu. Nilainya ditambahkan ke poinmu.",
     "autoDialogue": "narrator",
     "choices": [
       {
@@ -57,7 +57,7 @@
   {
     "type": "choice",
     "speaker": "Narator",
-    "text": "Sub-pilihan di dalam label.",
+    "text": "Di dalam sebuah cabang, boleh ada pilihan lagi.",
     "choices": [
       {
         "text": "Ke sub-label A",
@@ -76,7 +76,7 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Sub-label A. Sesudah ini kembali ke induk."
+    "text": "Sub-label A. Setelah ini cerita kembali ke alur utama."
   },
   {
     "type": "jump",
@@ -89,7 +89,7 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Sub-label B. Sesudah ini kembali ke induk juga."
+    "text": "Sub-label B. Setelah ini cerita juga kembali ke alur utama."
   },
   {
     "type": "jump",
@@ -163,7 +163,7 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Opsi bersyarat terambil. Poin {poin}."
+    "text": "Opsi khusus ini terbuka karena poinmu {poin}."
   },
   {
     "type": "jump",
@@ -176,7 +176,7 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Waktu habis, opsi timeout yang terambil."
+    "text": "Kamu memilih diam, atau waktunya habis lebih dulu."
   },
   {
     "type": "phase",
@@ -186,6 +186,6 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Chapter dua selesai dengan poin {poin}."
+    "text": "Bab dua selesai dengan poin {poin}."
   }
 ]

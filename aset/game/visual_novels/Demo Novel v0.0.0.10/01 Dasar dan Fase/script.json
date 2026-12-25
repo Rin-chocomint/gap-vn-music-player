@@ -6,7 +6,7 @@
   {
     "type": "scene",
     "sceneType": "text_screen",
-    "text": "Chapter satu: dasar naskah.",
+    "text": "Bab satu: dasar naskah.",
     "duration": 2500,
     "transition": "fade_black"
   },
@@ -14,7 +14,7 @@
     "type": "dialogue",
     "speaker": "Narator",
     "background": "../scene_bg_1788521435125.jpeg",
-    "text": "Latar dipasang di entri ini dan menempel sampai ada yang menggantinya.",
+    "text": "Latar ini tetap tampil sampai ada baris lain yang menggantinya.",
     "transition": "fade_black"
   },
   {
@@ -42,7 +42,7 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Halo, {nama}. Namamu barusan disimpan ke variabel cerita."
+    "text": "Halo, {nama}. Namamu sudah disimpan dan bisa dipakai di sepanjang cerita."
   },
   {
     "type": "dialogue",
@@ -86,52 +86,52 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos satu. Tak ada tag, tak ada aset, murni teks."
+    "text": "Bagian ini hanya berisi teks, jadi cocok untuk mencoba beberapa cara membaca."
   },
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos dua."
+    "text": "Tahan Ctrl untuk mempercepat cerita, lalu lepaskan untuk kembali membaca seperti biasa."
   },
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos tiga."
+    "text": "Tombol AUTO menampilkan baris berikutnya tanpa perlu diklik."
   },
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos empat."
+    "text": "Terlewat satu baris? Gulir ke atas atau tekan PageUp untuk mundur."
   },
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos lima."
+    "text": "Riwayat di pojok kanan atas menyimpan percakapan yang sudah lewat."
   },
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos enam."
+    "text": "Dari Riwayat, kamu juga bisa menyimpan cerita dan memuatnya kembali."
   },
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos tujuh."
+    "text": "Cerita tersimpan otomatis setiap kali masuk ke fase baru."
   },
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos delapan."
+    "text": "Kecepatan teks dan volume suara diatur lewat Pengaturan."
   },
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos sembilan."
+    "text": "Di sana, SKIP juga bisa dibatasi hanya untuk teks yang sudah dibaca."
   },
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Baris polos sepuluh."
+    "text": "Semua itu tersedia di setiap novel tanpa kode tambahan."
   },
   {
     "type": "phase",
@@ -141,6 +141,6 @@
   {
     "type": "dialogue",
     "speaker": "Narator",
-    "text": "Chapter satu selesai. Layar akhir seharusnya muncul sesudah baris ini."
+    "text": "Bab satu selesai. Bab berikutnya memperlihatkan pilihan dan variabel."
   }
 ]

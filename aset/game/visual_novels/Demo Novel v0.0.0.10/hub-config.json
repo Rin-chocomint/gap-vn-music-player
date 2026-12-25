@@ -43,7 +43,7 @@
       "id": "hub_scene_warning_mtmvh2p5kf",
       "name": "Peringatan",
       "type": "warning",
-      "enabled": true,
+      "enabled": false,
       "order": 21,
       "render": "code",
       "background": {
