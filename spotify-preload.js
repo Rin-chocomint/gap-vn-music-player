@@ -1,8 +1,9 @@
 // ============================================================================
 // Preload webview Spotify
 // Pasangan webview-preload.js untuk Spotify. Mengirim kanal yang sama
-// (track-changed, playback-update, play-state) supaya player aplikasi, mini
-// player, overlay, dan Discord RPC tidak perlu tahu layanan mana yang berbunyi.
+// (track-changed, playback-update, play-state, dan analyser-data bila
+// dinyalakan) supaya player aplikasi, mini player, overlay, dan Discord RPC
+// tidak perlu tahu layanan mana yang berbunyi.
 // Kontrol datang lewat kanal 'spotify-command' (webview.send), bukan lewat
 // objek yang dipasang ke window halaman: skrip Spotify tidak perlu melihat apa
 // pun dari aplikasi ini.
@@ -11,15 +12,43 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const MEDIA_EVENT = 'gap-spotify-media-state';
 const MEDIA_REQUEST_EVENT = 'gap-spotify-media-request';
+const ANALYSER_EVENT = 'gap-spotify-analyser';
+const ANALYSER_COMMAND_EVENT = 'gap-spotify-analyser-command';
 const TICK_MS = 500;
+
+// Analyser visualizer. Objek ini dikirim ke main world sebagai argumen karena
+// fungsi hook diserialkan dan tidak boleh merujuk konstanta di luarnya.
+const ANALYSER_SAMPLE_MS = 16;
+const ANALYSER_CONFIG = {
+    // Sama dengan analyser YouTube Music: 32 bin, dipetakan visualizer ke 42 batang.
+    fftSize: 64,
+    // AnalyserNode menghaluskan per pembacaan, bukan per detik. Dibaca sekitar 60
+    // kali per detik, 0,5 memberi jejak yang kira-kira segesit YouTube Music yang
+    // dibaca jauh lebih sering dengan 0,8.
+    smoothing: 0.5,
+    sampleMs: ANALYSER_SAMPLE_MS,
+    // Tiga detik tanpa sinyal selagi lagu berbunyi dianggap senyap.
+    silentFrames: Math.round(3000 / ANALYSER_SAMPLE_MS),
+    // Detak diagnosis: potret keadaan analyser dikirim ke host selama menyala.
+    diagMs: 5000,
+    // resume() yang tidak selesai selama ini dianggap gagal.
+    resumeTimeoutMs: 2000
+};
 
 // Semua selektor bergantung pada atribut data-testid web player Spotify.
 // Kalau Spotify mengganti nama atribut ini, judul/kontrol diam tanpa error;
 // Media Session tetap jadi sumber judul, artis, album, dan kover.
+//
+// Widget Now Playing punya dua versi, now-playing-widget dan now-playing-widget-v2
+// (uji coba bertahap; akun yang sama bisa mendapat yang mana saja). Selektor anak
+// di bawah hanya cadangan. Deteksi iklan memakai ada-tidaknya elemen di dalam
+// widget, bukan nama testid anaknya, karena isi versi 2 belum dipetakan.
+const WIDGET = ':is([data-testid="now-playing-widget"], [data-testid="now-playing-widget-v2"])';
 const SELECTOR = {
-    title: '[data-testid="now-playing-widget"] [data-testid="context-item-info-title"]',
-    artists: '[data-testid="now-playing-widget"] [data-testid="context-item-info-artist"]',
-    cover: '[data-testid="now-playing-widget"] [data-testid="cover-art-image"]',
+    widget: WIDGET,
+    title: WIDGET + ' [data-testid="context-item-info-title"]',
+    artists: WIDGET + ' [data-testid="context-item-info-artist"]',
+    cover: WIDGET + ' [data-testid="cover-art-image"]',
     playPause: '[data-testid="control-button-playpause"]',
     next: '[data-testid="control-button-skip-forward"]',
     prev: '[data-testid="control-button-skip-back"]',
@@ -39,8 +68,13 @@ const SELECTOR = {
 // Preload juga bisa meminta laporan saat itu juga lewat requestEventName.
 // dispatchEvent berjalan sinkron di semua world yang berbagi DOM, jadi
 // mediaState sudah segar begitu dispatchEvent di preload kembali.
+//
+// Analyser untuk visualizer ikut hidup di fungsi yang sama karena butuh elemen
+// yang ditangkap hook ini. Ia mati sampai host memintanya (perintah
+// setAnalyser), lalu frame dan statusnya pulang lewat analyserEventName dan
+// diteruskan ke host oleh pendengar di bawah.
 // ============================================================================
-function installMediaHook(eventName, requestEventName) {
+function installMediaHook(eventName, requestEventName, analyserEventName, analyserCommandName, analyserConfig) {
     let media = null;
     const report = () => {
         if (!media) return;
@@ -48,24 +82,281 @@ function installMediaHook(eventName, requestEventName) {
             detail: JSON.stringify({ paused: media.paused, currentTime: media.currentTime, duration: media.duration })
         }));
     };
+
+    // --- Analyser untuk visualizer ---
+    // Begitu createMediaElementSource dipanggil, suara elemen itu hanya lewat
+    // AudioContext dan tidak bisa dikembalikan. Karena itu context dipastikan
+    // berjalan dulu sebelum elemen disambung: context yang macet tidak boleh
+    // sempat membisukan lagu.
+    const watched = new WeakSet();
+    const tapped = new WeakSet();
+    let wanted = false;
+    let audioCtx = null;
+    let analyser = null;
+    let bins = null;
+    let timer = 0;
+    let diagTimer = 0;
+    let quietFrames = 0;
+    let framesSent = 0;
+    let maxPeak = 0;
+    let seen = 0;
+    let lastError = '';
+    let lastStatus = '';
+    let queue = Promise.resolve();
+
+    const emit = (message) => {
+        document.dispatchEvent(new CustomEvent(analyserEventName, { detail: JSON.stringify(message) }));
+    };
+
+    const errorText = (err) => String((err && err.name) || 'Error') + ': ' + String((err && err.message) || '').slice(0, 120);
+
+    // Potret keadaan untuk diagnosis. Yang ikut hanya skema sumber media (blob,
+    // https, ...), bukan URL-nya.
+    const describe = () => {
+        const el = media;
+        return {
+            media: !!el,
+            paused: el ? el.paused : null,
+            keys: el ? !!el.mediaKeys : null,
+            src: el ? String(el.currentSrc || el.src || '').split(':')[0] : null,
+            ready: el ? el.readyState : null,
+            decoded: el && typeof el.webkitAudioDecodedByteCount === 'number' ? el.webkitAudioDecodedByteCount : null,
+            connected: el ? el.isConnected : null,
+            parked: el ? !!el.closest('#video-player-parking-surface') : null,
+            domMedia: document.querySelectorAll('video,audio').length,
+            tapped: el ? tapped.has(el) : null,
+            ctx: audioCtx ? audioCtx.state : null,
+            rate: audioCtx ? audioCtx.sampleRate : null,
+            seen,
+            frames: framesSent,
+            maxPeak,
+            error: lastError
+        };
+    };
+
+    const sendDiag = () => emit({ type: 'diag', info: describe() });
+
+    const announce = (state, reason) => {
+        const key = state + ':' + (reason || '');
+        if (key === lastStatus) return;
+        lastStatus = key;
+        emit({ type: 'status', state, reason: reason || '', info: describe() });
+    };
+
+    const sendFrame = (data, playing) => {
+        emit({ type: 'frame', data, playing });
+    };
+
+    // Hanya sumber MSE/EME yang boleh disambung. Sumber lintas origin tanpa CORS
+    // dibisukan Web Audio, dan itu berarti suaranya hilang, bukan cuma visualizer
+    // yang diam.
+    const canTap = (el) => !!el.mediaKeys || /^blob:/.test(el.currentSrc || el.src || '');
+
+    // Alasan analyser belum bisa jalan, atau string kosong bila elemen siap disambung.
+    const blocker = () => {
+        if (!media) return 'no-media';
+        if (media.paused) return 'paused';
+        return canTap(media) ? '' : 'not-tappable';
+    };
+
+    // Mengembalikan alasan gagal, atau string kosong bila context berjalan.
+    // resume() yang tidak pernah selesai (kebijakan autoplay, tanpa perangkat
+    // suara) dihitung gagal juga: tanpa batas waktu, analyser menggantung diam
+    // dan tidak ada yang melaporkan apa-apa.
+    const prepareContext = async () => {
+        if (!audioCtx) {
+            const Ctor = window.AudioContext || window.webkitAudioContext;
+            if (!Ctor) {
+                lastError = 'AudioContext tidak tersedia di halaman ini';
+                return 'no-audio-context';
+            }
+            audioCtx = new Ctor({ latencyHint: 'playback' });
+            analyser = audioCtx.createAnalyser();
+            analyser.fftSize = analyserConfig.fftSize;
+            analyser.smoothingTimeConstant = analyserConfig.smoothing;
+            analyser.connect(audioCtx.destination);
+            bins = new Uint8Array(analyser.frequencyBinCount);
+        }
+        if (audioCtx.state === 'running') return '';
+        let failure = '';
+        let expiry = 0;
+        try {
+            await Promise.race([
+                audioCtx.resume(),
+                new Promise((resolve) => { expiry = setTimeout(resolve, analyserConfig.resumeTimeoutMs); })
+            ]);
+        } catch (err) {
+            failure = errorText(err);
+        }
+        clearTimeout(expiry);
+        if (audioCtx.state === 'running') return '';
+        lastError = failure || 'resume() tidak membuat context berjalan (state ' + audioCtx.state + ')';
+        return 'context-not-running';
+    };
+
+    const tapNow = async (el) => {
+        if (tapped.has(el)) return true;
+        try {
+            const failure = await prepareContext();
+            if (failure) {
+                announce('failed', failure);
+                return false;
+            }
+            audioCtx.createMediaElementSource(el).connect(analyser);
+            tapped.add(el);
+            return true;
+        } catch (err) {
+            lastError = errorText(err);
+            announce('failed', 'tap-failed:' + ((err && err.name) || 'Error'));
+            return false;
+        }
+    };
+
+    // Satu per satu, supaya dua elemen yang main hampir bersamaan (mis. iklan
+    // lalu lagu) tidak berebut membuat context.
+    const tap = (el) => {
+        queue = queue.then(() => tapNow(el)).catch(() => false);
+        return queue;
+    };
+
+    // Frame nol terakhir wajib: host menyimpan frame terakhir apa adanya, jadi
+    // tanpa ini batang visualizer macet di ketinggian terakhir saat lagu dijeda.
+    const stopSampling = () => {
+        if (timer) {
+            clearInterval(timer);
+            timer = 0;
+        }
+        sendFrame(new Array(bins ? bins.length : analyserConfig.fftSize / 2).fill(0), false);
+    };
+
+    const sample = () => {
+        if (!analyser || !media || media.paused) {
+            stopSampling();
+            return;
+        }
+        // Context bisa terhenti setelah elemen disambung. Selama itu suara
+        // elemen ikut diam, jadi lanjutkan terus dan laporkan.
+        if (audioCtx.state !== 'running') {
+            audioCtx.resume().catch(() => {});
+            announce('failed', 'context-suspended');
+            return;
+        }
+        analyser.getByteFrequencyData(bins);
+        let peak = 0;
+        for (let i = 0; i < bins.length; i++) {
+            if (bins[i] > peak) peak = bins[i];
+        }
+        framesSent++;
+        if (peak > maxPeak) maxPeak = peak;
+        if (peak > 0) {
+            quietFrames = 0;
+            announce('running');
+        } else if (++quietFrames >= analyserConfig.silentFrames) {
+            announce('silent');
+        }
+        sendFrame(Array.from(bins), true);
+    };
+
+    // setInterval, bukan requestAnimationFrame: rAF berhenti total saat webview
+    // tersembunyi, dan webview Spotify memang sering ditutup selagi lagu jalan.
+    const startSampling = () => {
+        quietFrames = 0;
+        if (!timer) timer = setInterval(sample, analyserConfig.sampleMs);
+    };
+
+    const wake = () => {
+        if (!wanted) return;
+        const why = blocker();
+        if (why) {
+            announce('waiting', why);
+            return;
+        }
+        const el = media;
+        tap(el).then((ok) => {
+            if (ok && wanted && media === el && !el.paused) startSampling();
+        });
+    };
+
+    const watchForAnalyser = (el) => {
+        if (watched.has(el)) return;
+        watched.add(el);
+        seen++;
+        el.addEventListener('playing', () => {
+            if (el === media) wake();
+        });
+        ['pause', 'ended', 'emptied'].forEach((type) => {
+            el.addEventListener(type, () => {
+                if (wanted && el === media) stopSampling();
+            });
+        });
+    };
+
+    // Yang dianggap pemutar lagu: elemen yang lepas dari DOM, yang diparkir di
+    // permukaan parkir pemutar Spotify (terpasang di DOM tapi di luar layar), atau
+    // yang membawa kunci EME atau sumber blob. <video> Canvas (latar tanpa suara)
+    // terpasang di DOM tanpa ketiganya, jadi tidak ikut.
+    const isPlayerElement = (el) => !el.isConnected ||
+        !!el.closest('#video-player-parking-surface') ||
+        !!el.mediaKeys ||
+        /^blob:/.test(el.currentSrc || el.src || '');
+
+    const adopt = (el) => {
+        if (el === media || !isPlayerElement(el)) return false;
+        media = el;
+        ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata'].forEach((type) => {
+            el.addEventListener(type, report);
+        });
+        watchForAnalyser(el);
+        return true;
+    };
+
     const originalPlay = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
-        // <video> yang tertempel di DOM itu Canvas (video latar tanpa suara),
-        // bukan pemutar lagu.
-        if (this !== media && !this.isConnected) {
-            media = this;
-            ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata'].forEach((type) => {
-                this.addEventListener(type, report);
-            });
-        }
+        adopt(this);
         return originalPlay.apply(this, arguments);
     };
+
+    // Cadangan untuk elemen yang sudah terpasang di DOM dan baru membawa kunci EME
+    // sesudah play() dipanggil. Event media tidak menggelembung, tapi fase capture
+    // di document tetap menerimanya; pendengar yang dipasang adopt() ikut kebagian
+    // event yang sedang berjalan.
+    document.addEventListener('playing', (event) => {
+        if (event.target instanceof HTMLMediaElement) adopt(event.target);
+    }, true);
     document.addEventListener(requestEventName, report);
     setInterval(report, 1000);
+
+    document.addEventListener(analyserCommandName, (event) => {
+        let enabled;
+        try {
+            enabled = !!JSON.parse(event.detail).enabled;
+        } catch (err) {
+            return;
+        }
+        if (enabled === wanted) return;
+        wanted = enabled;
+        if (enabled) {
+            framesSent = 0;
+            maxPeak = 0;
+            lastError = '';
+            announce('waiting', blocker() || 'tapping');
+            wake();
+            sendDiag();
+            diagTimer = setInterval(sendDiag, analyserConfig.diagMs);
+        } else {
+            clearInterval(diagTimer);
+            diagTimer = 0;
+            stopSampling();
+            announce('off');
+        }
+    });
 }
 
 try {
-    contextBridge.executeInMainWorld({ func: installMediaHook, args: [MEDIA_EVENT, MEDIA_REQUEST_EVENT] });
+    contextBridge.executeInMainWorld({
+        func: installMediaHook,
+        args: [MEDIA_EVENT, MEDIA_REQUEST_EVENT, ANALYSER_EVENT, ANALYSER_COMMAND_EVENT, ANALYSER_CONFIG]
+    });
 } catch (err) {
     console.warn('[Spotify Preload] Hook elemen media gagal dipasang:', err);
 }
@@ -76,6 +367,28 @@ document.addEventListener(MEDIA_EVENT, (event) => {
         mediaState = JSON.parse(event.detail);
     } catch (err) {
         mediaState = null;
+    }
+});
+
+// Frame, status, dan detak diagnosis analyser dari main world. Status dan detak
+// juga ditulis ke konsol webview ini, jadi terbaca di DevTools Spotify tanpa
+// membuka DevTools jendela utama.
+document.addEventListener(ANALYSER_EVENT, (event) => {
+    let message = null;
+    try {
+        message = JSON.parse(event.detail);
+    } catch (err) {
+        return;
+    }
+    if (!message) return;
+    if (message.type === 'frame' && Array.isArray(message.data)) {
+        ipcRenderer.sendToHost('analyser-data', { data: message.data, isPlaying: message.playing === true });
+    } else if (message.type === 'status') {
+        console.log('[Spotify Analyser]', message.state, message.reason || '', JSON.stringify(message.info || {}));
+        ipcRenderer.sendToHost('analyser-status', { state: message.state, reason: message.reason, info: message.info });
+    } else if (message.type === 'diag') {
+        console.log('[Spotify Analyser] diag', JSON.stringify(message.info || {}));
+        ipcRenderer.sendToHost('analyser-diag', { info: message.info });
     }
 });
 
@@ -100,6 +413,31 @@ function largestArtwork(artwork) {
     return best;
 }
 
+// Penanda iklan. Dua penanda eksplisit yang tidak bergantung bahasa akun
+// dipercaya langsung: atribut data-testadtype di bilah Now Playing ("ad-type-ad"
+// saat iklan, "ad-type-none" saat lagu biasa; keduanya teramati), dan tautan
+// konteks widget bertipe "ad". Aturan cadangan hanya untuk saat bilah tidak
+// menjawab (atribut hilang atau bernilai yang belum dikenal): widget tanpa gambar
+// sampul dan tanpa tautan artis, sementara Media Session juga tanpa artis. Lagu
+// dan episode biasa selalu punya ketiganya. Media Session sendiri tidak cukup:
+// iklan pun mengisinya (judul "Iklan", sampul iklan).
+function readAdSignals(md) {
+    const bar = document.querySelector('[data-testid="now-playing-bar"]');
+    const adType = bar ? bar.getAttribute('data-testadtype') : null;
+    const explicit = adType === 'ad-type-ad' ||
+        !!document.querySelector(WIDGET + ' [data-context-item-type="ad"]');
+    // "none" adalah jawaban eksplisit bahwa ini bukan iklan, jadi aturan cadangan
+    // tidak boleh menimpanya: file lokal dan episode tanpa sampul atau tautan
+    // artis bukan iklan.
+    const notAd = adType === 'ad-type-none';
+    const widgets = Array.from(document.querySelectorAll(WIDGET));
+    const heuristic = !explicit && !notAd && !!md && widgets.length > 0 &&
+        !(md.artist && String(md.artist).trim()) &&
+        !widgets.some((widget) => widget.querySelector('img')) &&
+        !widgets.some((widget) => widget.querySelector('a[href*="/artist/"]'));
+    return { explicit, heuristic };
+}
+
 function readTrack() {
     const md = navigator.mediaSession ? navigator.mediaSession.metadata : null;
     const artistEls = Array.from(document.querySelectorAll(SELECTOR.artists));
@@ -109,9 +447,7 @@ function readTrack() {
         artist: (md && md.artist) || artistEls.map((a) => a.textContent.trim()).join(', '),
         album: (md && md.album) || '',
         thumbnail: largestArtwork(md && md.artwork) || (cover && cover.src) || '',
-        // Saat iklan, Media Session tetap berisi ("Iklan"/"Advertisement") tapi
-        // widget tidak punya tautan artis.
-        isAd: !!md && artistEls.length === 0
+        ad: readAdSignals(md)
     };
 }
 
@@ -147,6 +483,10 @@ function formatTime(seconds) {
     return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
 }
 
+// Aturan cadangan iklan harus bertahan sebentar: saat lagu berganti widget
+// sempat kosong, dan itu bukan iklan.
+const AD_HEURISTIC_MS = 900;
+let adHeuristicSince = 0;
 let lastTrackKey = null;
 
 function sendState(force = false) {
@@ -154,6 +494,15 @@ function sendState(force = false) {
     if (!track.title) return;
     const { currentTime, duration } = readProgress();
     const isPlaying = !!(mediaState && !mediaState.paused);
+
+    if (track.ad.heuristic) {
+        if (!adHeuristicSince) adHeuristicSince = Date.now();
+    } else {
+        adHeuristicSince = 0;
+    }
+    const heuristicAd = adHeuristicSince > 0 && Date.now() - adHeuristicSince >= AD_HEURISTIC_MS;
+    const isAd = track.ad.explicit || heuristicAd;
+    const adSignal = track.ad.explicit ? 'explicit' : (heuristicAd ? 'heuristic' : '');
 
     const trackId = readCurrentTrackId();
     const trackKey = [track.title, track.artist, track.thumbnail, trackId].join('|');
@@ -173,7 +522,8 @@ function sendState(force = false) {
         thumbnail: track.thumbnail,
         artist: track.artist,
         album: track.album,
-        isAd: track.isAd,
+        isAd,
+        adSignal,
         trackId
     });
     ipcRenderer.sendToHost('play-state', { playing: isPlaying });
@@ -195,7 +545,7 @@ function getTrackId(link) {
 }
 
 function readCurrentTrackId() {
-    const widgets = document.querySelectorAll('[data-testid="now-playing-widget"]');
+    const widgets = document.querySelectorAll(SELECTOR.widget);
     if (widgets.length !== 1) return null;
     const widget = widgets[0];
     const links = Array.from(widget.querySelectorAll('[data-testid="context-item-info-title"] a[href], a[data-testid="context-item-link"][href]'));
@@ -354,6 +704,13 @@ const COMMANDS = {
     seek: (seconds) => seekTo(seconds),
     scanRenderedPlaylist: (arg) => sendRenderedPlaylist(arg),
     playRenderedEntry: (arg) => playRenderedEntry(arg),
+    // Dikirim host saat sakelar sesi berubah dan tiap halaman Spotify selesai
+    // dimuat, karena preload ini memulai analyser dalam keadaan mati di tiap muatan.
+    setAnalyser: (arg) => {
+        document.dispatchEvent(new CustomEvent(ANALYSER_COMMAND_EVENT, {
+            detail: JSON.stringify({ enabled: !!(arg && arg.enabled) })
+        }));
+    },
     // Dipakai saat Spotify baru mengambil alih kontrol: judul yang sama tidak
     // akan dikirim ulang dengan sendirinya.
     resendState: () => sendState(true)

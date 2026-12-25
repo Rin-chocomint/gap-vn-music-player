@@ -791,7 +791,7 @@
                         <div id="ad-skipper-sub-options" class="sub-options-box">
 
                             <div class="option-row-checkbox"
-                                data-description="Secara otomatis mematikan suara (Mute) saat iklan terdeteksi, dan mengembalikan suara saat lagu mulai.">
+                                data-description="Secara otomatis mematikan suara (Mute) saat iklan terdeteksi, dan mengembalikan suara saat lagu mulai. Berlaku untuk YouTube Music dan Spotify. Spotify tidak punya tombol skip, jadi di sana hanya mute yang tersedia dan iklan tetap diputar sampai selesai.">
                                 <div class="label-text-wrapper" style="font-size: 0.85rem;">Auto Mute Ads</div>
                                 <input type="checkbox" id="auto-mute-ads-checkbox" />
                             </div>
@@ -865,6 +865,12 @@
                         data-description="Menampilkan teks pemantau di pojok kiri atas layar: pemakaian CPU dan RAM tiap proses aplikasi, serta pekerjaan yang sedang berjalan seperti musik, video wallpaper, AudioContext, dan webview. Berlaku langsung tanpa menekan Apply dan hanya untuk sesi ini.">
                         <span class="label-text">Tampilkan HUD Beban Kerja</span>
                         <input type="checkbox" id="toggle-debug-hud-checkbox" />
+                    </div>
+
+                    <div class="option-row-checkbox"
+                        data-description="Eksperimental. Menempelkan analyser pada pemutar Spotify supaya visualizer, overlay, dan rhythm overlay bergerak mengikuti lagu. Suara pemutar Spotify akan dialirkan lewat Web Audio. Berlaku langsung tanpa menekan Apply dan hanya untuk sesi ini. Jika suara Spotify bermasalah, matikan opsi ini lalu mulai ulang aplikasi.">
+                        <span class="label-text">Analyser Spotify (Eksperimental)</span>
+                        <input type="checkbox" id="toggle-spotify-analyser-checkbox" />
                     </div>
                 </div>
 

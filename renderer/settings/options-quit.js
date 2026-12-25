@@ -2272,7 +2272,8 @@ audioElement.addEventListener('ended', () => {
 
 /* Visualizer */
 document.addEventListener("DOMContentLoaded", () => {
-    let webviewAnalyserData = new Uint8Array(32).fill(0);
+    // webviewAnalyserData dideklarasikan di online-webview.js: dua layanan online
+    // mengisinya lewat feedOnlineAnalyser.
     let audioCtx, analyser;
 
     const NUM_BARS_LOCAL = 40;
@@ -2302,10 +2303,7 @@ document.addEventListener("DOMContentLoaded", () => {
             ipcRenderer.send('subtitle-update', e.args[0] || { text: '' });
 
         } else if (e.channel === 'analyser-data') {
-            const { data } = e.args[0];
-            if (data && data.length > 0) {
-                webviewAnalyserData = new Uint8Array(data);
-            }
+            feedOnlineAnalyser('ytmusic', e.args[0]);
         }
         if (e.channel === 'request-auto-skip-instant') {
             const coords = e.args[0]; // Ambil koordinat langsung dari preload

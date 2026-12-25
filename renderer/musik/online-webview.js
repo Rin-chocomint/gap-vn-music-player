@@ -349,6 +349,19 @@ async function handleOnlineWebviewMessage(e, source) {
         spotifyShuffleBridge.receive(e.channel, e.args[0]);
         return;
     }
+    if (source === 'spotify' && e.channel === 'analyser-status') {
+        spotifyAnalyserSwitch.receiveStatus(e.args[0]);
+        return;
+    }
+    if (source === 'spotify' && e.channel === 'analyser-diag') {
+        spotifyAnalyserSwitch.receiveDiag(e.args[0]);
+        return;
+    }
+    // Pembisuan iklan mengikuti halaman Spotify sendiri, bukan layanan yang sedang
+    // dikendalikan aplikasi, jadi dibaca sebelum gerbang acceptOnlineState.
+    if (source === 'spotify' && e.channel === 'playback-update' && e.args[0]) {
+        spotifyAdMute.observe(e.args[0].isAd === true, e.args[0].adSignal);
+    }
     if (ONLINE_STATE_CHANNELS.includes(e.channel) && !acceptOnlineState(source, e.channel, e.args[0])) return;
     if (source === 'spotify' && controlledMusicService === 'spotify' && controlMode === 'webview') {
         if (e.channel === 'track-changed') spotifyShuffleBridge.trackChanged();
@@ -363,12 +376,11 @@ async function handleOnlineWebviewMessage(e, source) {
         return;
     }
 
-    if (e.channel === 'analyser-data') {
-        const { isPlaying, data } = e.args[0];
-        // console.log('[Main App] MENERIMA data analyser:', data.slice(0, 5));
-        if (data && data.length > 0) {
-            webviewAnalyserData = new Uint8Array(data);
-        }
+    // Frame YT Music masuk lewat pendengar visualizer di options-quit.js; cabang
+    // ini khusus Spotify.
+    if (source === 'spotify' && e.channel === 'analyser-data') {
+        feedOnlineAnalyser(source, e.args[0]);
+        return;
     }
 
     // --- Log & anomali alur login YT Music / Google (dari webview-preload) ---
@@ -875,6 +887,34 @@ const spotifyShuffleBridge = createSpotifyShuffleBridge({
     }
 });
 
+const { createSpotifyAnalyserSwitch } = require(path.join(__dirname, 'renderer', 'musik', 'spotify-analyser'));
+const spotifyAnalyserSwitch = createSpotifyAnalyserSwitch({
+    storage: window.sessionStorage,
+    send: (command, arg) => sendSpotifyCommand(command, arg),
+    notify: (message, type, details) => showNotification(message, type, details),
+    log: (...args) => console.log('[Spotify Analyser]', ...args),
+    isAdPlaying: () => spotifyAdMute.isAdPlaying()
+});
+
+const { createSpotifyAdMute, adMuteOptionEnabled } = require(path.join(__dirname, 'renderer', 'musik', 'spotify-ad-mute'));
+let spotifyAdMuteAnnounced = false;
+const spotifyAdMute = createSpotifyAdMute({
+    setMuted: (muted) => spotifyWebview.setAudioMuted(muted),
+    isEnabled: () => adMuteOptionEnabled(document),
+    // Satu toast per sesi aplikasi: iklan berikutnya cukup masuk log.
+    onMute: () => {
+        if (spotifyAdMuteAnnounced) return;
+        spotifyAdMuteAnnounced = true;
+        showNotification('Iklan Spotify terdeteksi. Suara dibisukan sampai lagu kembali.', 'notification-success');
+    },
+    log: (...args) => console.log('[Spotify Iklan]', ...args)
+});
+const spotifyAnalyserCheckbox = document.getElementById('toggle-spotify-analyser-checkbox');
+if (spotifyAnalyserCheckbox) {
+    spotifyAnalyserCheckbox.checked = spotifyAnalyserSwitch.isEnabled();
+    spotifyAnalyserCheckbox.addEventListener('change', () => spotifyAnalyserSwitch.setEnabled(spotifyAnalyserCheckbox.checked));
+}
+
 function stopSpotifyShuffle() {
     const state = spotifyShuffleBridge.getState();
     if (state.phase === 'stopped') return;
@@ -916,10 +956,37 @@ function acceptOnlineState(source, channel, data) {
     return true;
 }
 
+// Umpan visualizer layanan online: frekuensi 0-255 yang dibaca loop visualizer
+// di options-quit.js. Webview YT Music yang menganggur tetap mengirim frame nol,
+// jadi tanpa gerbang per layanan frame itu menimpa frame Spotify dan batang
+// visualizer berkedip.
+let webviewAnalyserData = new Uint8Array(32).fill(0);
+
+function acceptOnlineAnalyser(source) {
+    if (source === 'spotify') return controlMode === 'webview' && controlledMusicService === 'spotify';
+    return controlledMusicService !== 'spotify';
+}
+
+function feedOnlineAnalyser(source, payload) {
+    const data = payload && payload.data;
+    if (!data || data.length === 0 || !acceptOnlineAnalyser(source)) return;
+    // Iklan yang dibisukan tidak boleh menggerakkan visualizer dan rhythm overlay.
+    if (source === 'spotify' && spotifyAdMute.isMuted()) {
+        webviewAnalyserData = new Uint8Array(data.length);
+        return;
+    }
+    webviewAnalyserData = new Uint8Array(data);
+}
+
 function takeOverMusicControl(source) {
     const sourceChanged = controlledMusicService !== source;
     if (!sourceChanged && controlMode === 'webview') return;
-    if (sourceChanged && source !== 'spotify') stopSpotifyShuffle();
+    if (sourceChanged && source !== 'spotify') {
+        stopSpotifyShuffle();
+        spotifyAdMute.release();
+    }
+    // Frame terakhir layanan lama tidak boleh tersisa di visualizer layanan baru.
+    if (sourceChanged) webviewAnalyserData.fill(0);
     // playPause hanya untuk layanan lama yang sedang memegang kontrol. Saat
     // sumber sama mengambil alih dari lokal, toggle justru menjeda lagu baru.
     if (sourceChanged && controlMode === 'webview' && webviewIsPlaying) {
@@ -1031,13 +1098,23 @@ if (spotifyWebview) {
     });
     spotifyWebview.addEventListener('did-start-navigation', (e) => {
         if (e.isMainFrame) stopSpotifyShuffle();
+        // Pembisuan iklan melekat di webContents dan ikut ke halaman berikutnya;
+        // navigasi di tempat (SPA) bukan halaman baru.
+        if (e.isMainFrame && !e.isInPlace) spotifyAdMute.release();
     });
     spotifyWebview.addEventListener('did-navigate-in-page', (e) => {
         if (e.isMainFrame) stopSpotifyShuffle();
     });
-    spotifyWebview.addEventListener('destroyed', () => stopSpotifyShuffle());
-    spotifyWebview.addEventListener('render-process-gone', () => stopSpotifyShuffle());
+    spotifyWebview.addEventListener('destroyed', () => {
+        stopSpotifyShuffle();
+        spotifyAdMute.release();
+    });
+    spotifyWebview.addEventListener('render-process-gone', () => {
+        stopSpotifyShuffle();
+        spotifyAdMute.release();
+    });
     spotifyWebview.addEventListener('did-finish-load', () => clearLocalPause('spotify'));
+    spotifyWebview.addEventListener('dom-ready', () => spotifyAnalyserSwitch.apply());
     spotifyWebview.addEventListener('did-stop-loading', () => hideLoader());
     spotifyWebview.addEventListener('did-fail-load', (e) => {
         // -3 itu navigasi yang dibatalkan (mis. dialihkan), bukan kegagalan.
