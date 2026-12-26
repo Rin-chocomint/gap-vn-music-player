@@ -1,82 +1,112 @@
-# Gap VN & Music Player (Engine)
+# Gap VN & Music Player
+
 **Codename: VN 0**
 
-Repositori ini berisi **Kode Sumber (Source Code)** dari mesin *Visual Novel & Music Player* yang dikembangkan oleh Rd/Rin Chocomint.
+Gap adalah aplikasi Windows yang menggabungkan pemutar musik dan engine visual novel. Novel disusun lewat editor visual di dalam aplikasi, sedangkan musik dapat diputar dari berkas lokal, YouTube Music, atau Spotify. Repositori ini berisi kode sumbernya, yang dikembangkan oleh Rd/Rin Chocomint.
 
-Proyek ini dirancang sebagai kerangka kerja (framework) yang ringan untuk membuat Visual Novel berbasis web/electron yang terintegrasi dengan pemutar musik lokal.
+> **Status: alpha.** Perbaikan dirilis bertahap lewat jalur pra-rilis. Bug masih mungkin muncul, dan sebagian fitur dapat berubah di versi berikutnya.
 
-> **Status: alpha.** Jalur rilisnya pra-rilis, jadi perbaikan datang bertahap lewat pembaruan otomatis. Masih mungkin ada bug, dan bentuk sebagian fitur bisa berubah di versi berikutnya.
+## Fitur
 
-## License (Lisensi)
-Software ini dirilis di bawah lisensi **ISC License (Modified)**.
+**Pemutar musik**
 
-Anda bebas menggunakan, memodifikasi, dan mendistribusikan engine ini untuk keperluan pribadi maupun komersial, **DENGAN SYARAT**:
-1.  **Atribusi:** Anda wajib menyertakan kembali file `LICENSE` asli dan memberikan kredit kepada pencipta asli (**Rd Chocomint / Rin Chocomint**) pada bagian kredit aplikasi/game Anda.
-2.  **Modifikasi:** Jika Anda memodifikasi engine ini, Anda didorong untuk tetap mencantumkan "Powered by Gap VN Engine".
+- Playlist dari berkas MP3 lokal, serta YouTube Music dan Spotify lewat webview.
+- Mode Native yang hanya membuka YouTube Music atau Spotify, untuk pemakaian daya yang lebih hemat.
+- Mini player dan overlay yang dapat ditumpuk di atas aplikasi lain, termasuk GIF/Media Overlay Studio untuk gambar, video, dan audio.
+- Visualizer WebGPU dan wallpaper video sebagai latar.
+- Discord Rich Presence.
 
-> Lihat file [LICENSE](./LICENSE) untuk detail lengkap.
+**Engine visual novel**
 
-## Support kami...!!
-Jika kamu menyukai semua proyek yang kami kerjakan, Kamu bisa dukung kami dengan mentraktir kami jajanan melalui trakteer atau secangkir kopi melalui Ko-fi ❤️:
+- Editor visual untuk dialog, pilihan bercabang, sprite berlapis, transisi, variabel cerita, achievement, dan galeri.
+- Naskah disimpan sebagai JSON dan disunting lewat editor itu, tanpa perlu menulis kode.
+- Menu utama novel dapat dipilih dari pustaka template.
+- Kreator yang membutuhkan kendali lebih dapat menulis `player.html` sendiri atau menambahkan extension JavaScript.
+- Antarmuka pemutar novel tersedia dalam bahasa Indonesia, Inggris, dan Jepang.
 
-<a href="https://trakteer.id/rin_chocomint">
-  <img src="https://cdn.trakteer.id/images/embed/trbtn-red-1.png" width="200px">
-</a>
-&nbsp; <a href="https://ko-fi.com/rinchocomint">
-  <img src="https://storage.ko-fi.com/cdn/kofi2.png?v=3" width="200px">
-</a>
+## Unduhan
 
----
+Paket siap pakai untuk Windows 64-bit tersedia di halaman **[Releases](../../releases)**. Versi terbaru ditandai **Pre-release** dan berada di urutan paling atas.
 
-## Apa isinya
-Dua hal yang tinggal serumah:
+1. Unduh arsip ZIP dari rilis yang dipilih.
+2. Ekstrak seluruh isinya ke folder kosong.
+3. Jalankan `Gap.exe`. Aplikasi berjalan langsung dari folder itu tanpa proses pemasangan.
 
-**Pemutar musik.** Playlist dari berkas lokal, webview YouTube Music, mini player, overlay yang bisa ditumpuk di atas aplikasi lain, visualizer WebGPU, wallpaper video di latar, dan kehadiran Discord Rich Presence.
+Cara menambah musik dan wallpaper, memakai musik online, serta memperbarui aplikasi dijelaskan di berkas `resources/app/Petunjuk cara pakai aplikasi (Baca Akuu).txt` di dalam arsip.
 
-**Engine visual novel.** Bukan cuma pemutar ada editornya. Novel disusun dari JSON deklaratif lewat editor visual, bukan dengan menulis kode: dialog, pilihan bercabang, sprite berlapis, transisi, variabel cerita, achievement, galeri, dan hub menu utama yang bisa dipilih dari pustaka template. Yang mau turun lebih dalam bisa menulis `player.html` sendiri atau menambah extension JavaScript, tanpa kehilangan fitur bawaan engine.
+Paket rilis dilengkapi halaman About yang memuat sejarah pengembangan proyek ini. Repositori hanya memuat kode sumbernya tanpa konten pribadi tersebut, sehingga siap dikembangkan ulang oleh pengembang lain.
 
-Tiga bahasa antarmuka tersedia untuk runtime novel: Indonesia, Inggris, Jepang.
+## Pembaruan
 
-## Download & Release
-Versi siap pakai (Binary) untuk Windows dapat diunduh di menu Releases atau **[Klick disini!](../../releases)**, Rilis paling baru itu yang ber-tag (Pre-release), Tetapi jika kamu memilih versi Rilis Stable mulai dari versi 0.0.0.9 kamu tetap bisa mendapatkan versi Terbaru/Nightly melalui fitur Cek update.
+Di mode Native dan GIF/Media Overlay Studio, aplikasi memeriksa pembaruan saat dibuka. Di mode Game, pemeriksaan dijalankan dari **Options > Update**.
 
-* **Versi Release:** Berisi Engine siap pakai dengan halaman "About" yang memuat sejarah pengembangan proyek ini.
-* **Versi Repo:** Berisi kode sumber murni ("Clean") tanpa konten personal, siap untuk dikembangkan ulang oleh developer lain.
+Repositori ini menjadi sumber bagi updater. Aplikasi tidak dibungkus ASAR, sehingga setiap berkas di `resources/app/` memiliki jalur yang sama dengan berkas di repositori.
 
-Ekstrak arsipnya ke folder kosong lalu jalankan `Gap.exe` tidak ada pemasang, aplikasinya berjalan langsung dari folder itu. Petunjuk pemakaian sehari-hari (menambah musik, wallpaper, tips) ada di berkas `Petunjuk cara pakai aplikasi (Baca Akuu).txt` di dalam arsip.
+- **Pembaruan per berkas (Tier-1).** Updater membaca `versions.json` pada tag rilis terbaru, membandingkan hash SHA-256 setiap berkas terkelola, lalu hanya mengunduh yang berubah. Semua berkas diverifikasi sebelum ditulis. Jika satu berkas gagal, pembaruan dibatalkan tanpa mengubah apa pun.
+- **Paket penuh (Tier-2).** Jalur ini dipakai untuk perubahan yang tidak dapat dipasang per berkas, seperti pergantian versi Electron atau dependensi. Aplikasi mengunduh dan memverifikasi paket lengkap, lalu memasangnya setelah ditutup. Jika versi baru gagal dibuka, versi sebelumnya dipulihkan. Versi yang belum mendukung pemasangan otomatis mengarahkan pengguna ke halaman rilis.
 
-> Letak tombol **Releases** ada di sebelah kanan halaman ini. Pastikan kamu tidak mengambil versi lama untuk tahu kemajuan sebenarnya aplikasi ini.
+Novel, musik, wallpaper, karakter, dan save game tidak dikelola updater, sehingga pembaruan tidak menimpa atau menghapusnya. Daftar pengecualiannya ada di `updater.excludePaths` pada `versions.json`.
 
-## For Developers / Untuk Pengembang
-Ingin membuat Visual Novel sendiri atau memodifikasi engine ini?
+## Untuk pengembang
 
-1.  **Clone** repositori ini.
-2.  **Setup:** Jalankan `npm install` untuk mengunduh dependensi.
-3.  **Jalankan:** `npm start`.
-4.  **Bangun paket** (Windows x64): `npm run build` keluarannya di `dist/Gap-win32-x64/`.
+Kode ini diuji di Windows 64-bit dengan Node.js 24.
 
-Peta singkat kodenya:
+1. Clone repositori ini.
+2. Jalankan `npm install` untuk mengunduh dependensi.
+3. Jalankan `npm start` untuk membuka aplikasi.
+4. Jalankan `node --test "tests/**/*.test.js"` untuk menjalankan seluruh test. Penjelasannya ada di [tests/README.md](./tests/README.md).
+5. Jalankan `npm run build` untuk membuat paket Windows di `dist/Gap-win32-x64/`.
+
+Perintah build menyalin seluruh isi folder, termasuk berkas yang diabaikan git. Gunakan clone yang bersih supaya novel, musik, dan save game pribadi Anda tidak ikut masuk ke paket.
+
+### Memutar Spotify dari kode sumber
+
+Spotify memerlukan Widevine, sehingga aplikasi ini memakai Electron dari castLabs. Biner hasil `npm install` hanya memiliki tanda tangan VMP untuk pengembangan: login ke Spotify berhasil, tetapi lagunya tidak dapat diputar. Tandatangani biner tersebut dengan alat `castlabs-evs`, yang memerlukan akun EVS:
+
+```powershell
+python -m castlabs_evs.vmp sign-pkg node_modules/electron/dist
+```
+
+Ulangi langkah ini setiap kali `npm install` mengganti Electron. Paket hasil build juga perlu ditandatangani setelah selesai dibuat.
+
+### Struktur kode
 
 | Folder | Isi |
 |---|---|
-| `vn-engine/` | proses utama untuk sisi visual novel |
-| `vn-player/` | runtime novel: engine, tema, palet, template, extension |
-| `aset/game/` | editor novel (`vnManager`), modulnya, template hub |
+| `vn-engine/` | proses utama untuk sisi visual novel, termasuk updater |
+| `vn-player/` | runtime novel: engine, tema, palet, template, dan extension |
+| `aset/game/` | editor novel (`vnManager`), modulnya, dan template menu utama |
+| `aset/game/visual_novels/` | novel contoh dan novel buatan Anda |
 | `renderer/` | antarmuka aplikasi utama |
-| `aset/game/visual_novels/` | novel bawaan maupun buatanmu |
+| `gui-theme/` | pemuat tema antarmuka |
+| `tests/` | test otomatis |
 
-> **Catatan:** Folder `aset` di repositori ini hanya membawa satu novel contoh dan berkas sampel. Silakan ganti dengan aset kreatif Anda sendiri saat membuat proyek baru.
-
-## Cara pembaruan bekerja
-Repo ini adalah sumber kebenaran updater. Aplikasi tidak dibungkus ASAR, jadi berkas di `resources/app/` memetakan satu-satu ke path di repo.
-
-- **Tier-1 tambalan per berkas.** Updater membaca `versions.json` pada tag rilis terbaru, membandingkan hash SHA-256 tiap berkas terkelola, lalu hanya mengunduh yang berubah. Semua berkas diunduh dan diverifikasi lebih dulu; kalau satu saja gagal, seluruh pembaruan dibatalkan tanpa menulis apa pun.
-- **Tier-2 arsip penuh.** Untuk perubahan yang tak bisa ditambal per berkas (versi Electron, dependensi, aset biner besar), aplikasi mengarahkan pengguna ke halaman rilis.
-
-`updater.excludePaths` di `versions.json` menentukan apa yang **tidak** dikelola updater. Di dalamnya termasuk seluruh karya pengguna — novel, musik, wallpaper, karakter, dan save game — sehingga pembaruan tidak pernah menimpa atau menghapus buatan mereka.
+Folder `aset/` di repositori ini hanya membawa satu novel contoh dan berkas sampel. Gantilah dengan aset Anda sendiri saat membuat proyek baru.
 
 ## Kontribusi
-Proyek ini dikembangkan sebagai sarana belajar dan hobi. Jika Anda menemukan *bug* atau ingin menyumbangkan kode perbaikan, silakan buat *Pull Request* atau *Issue* di repositori ini.
+
+Proyek ini dikembangkan sebagai sarana belajar dan hobi. Laporan bug dan usulan perbaikan dapat dikirim lewat *Issue* atau *Pull Request* di repositori ini.
+
+## Dukung kami
+
+Jika Anda menyukai proyek yang kami kerjakan, Anda dapat mentraktir kami jajanan lewat Trakteer atau secangkir kopi lewat Ko-fi.
+
+<a href="https://trakteer.id/rin_chocomint">
+  <img src="https://cdn.trakteer.id/images/embed/trbtn-red-1.png" width="200px" alt="Dukung kami di Trakteer">
+</a>
+&nbsp; <a href="https://ko-fi.com/rinchocomint">
+  <img src="https://storage.ko-fi.com/cdn/kofi2.png?v=3" width="200px" alt="Dukung kami di Ko-fi">
+</a>
+
+## Lisensi
+
+Perangkat lunak ini dirilis di bawah **ISC License (Modified)**. Anda bebas menggunakan, memodifikasi, dan mendistribusikannya untuk keperluan pribadi maupun komersial dengan syarat berikut:
+
+1. **Atribusi.** Anda wajib menyertakan berkas `LICENSE` asli dan memberikan kredit kepada pencipta asli (**Rd Chocomint / Rin Chocomint**) di bagian kredit aplikasi atau game Anda.
+2. **Modifikasi.** Jika Anda memodifikasi engine ini, Anda dianjurkan untuk tetap mencantumkan "Powered by Gap VN Engine".
+
+Ketentuan lengkapnya ada di berkas [LICENSE](./LICENSE).
 
 ---
+
 **Copyright © 2026 Rd Chocomint / Rin Chocomint.**
